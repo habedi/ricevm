@@ -2520,3 +2520,592 @@ fn a_channel_alias_keeps_its_element_type() {
     );
     assert_raises(out, "a=3 b=4");
 }
+
+// ── Inferred-receiver ADT method calls ──────────────────────────
+
+#[test]
+fn adt_method_on_hd_and_hd_tl_of_list() {
+    let out = run_src(
+        r#"implement T;
+Item: adt {
+	v: int;
+	get: fn(it: self ref Item): int;
+};
+Item.get(it: self ref Item): int
+{
+	return it.v * 10;
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	items := ref Item(3) :: ref Item(7) :: nil;
+	a := (hd items).get();
+	b := (hd tl items).get();
+	raise "a=" + string a + " b=" + string b;
+}
+"#,
+    );
+    assert_raises(out, "a=30 b=70");
+}
+
+#[test]
+fn adt_method_on_alias_array_elem_copy_and_field_copy() {
+    let out = run_src(
+        r#"implement T;
+Box: adt {
+	v: int;
+	inc: fn(b: self ref Box, d: int): int;
+	get: fn(b: self ref Box): int;
+};
+Box.inc(b: self ref Box, d: int): int
+{
+	b.v = b.v + d;
+	return b.v;
+}
+Box.get(b: self ref Box): int
+{
+	return b.v;
+}
+Outer: adt {
+	inner: ref Box;
+};
+init(nil: ref Draw->Context, nil: list of string)
+{
+	b := ref Box(5);
+	c := b;
+	v1 := c.inc(4);
+
+	arr := array[2] of ref Box;
+	arr[0] = ref Box(11);
+	k := arr[0];
+	v2 := k.get();
+
+	outer := ref Outer(ref Box(23));
+	q := outer.inner;
+	v3 := q.get();
+
+	raise "v=" + string v1 + "," + string v2 + "," + string v3;
+}
+"#,
+    );
+    assert_raises(out, "v=9,11,23");
+}
+
+#[test]
+fn adt_method_on_constructor_expr_and_nested_array_field() {
+    let out = run_src(
+        r#"implement T;
+Box: adt {
+	v: int;
+	get: fn(b: self ref Box): int;
+};
+Box.get(b: self ref Box): int
+{
+	return b.v;
+}
+Wrap: adt {
+	items: array of ref Box;
+};
+init(nil: ref Draw->Context, nil: list of string)
+{
+	v1 := (ref Box(7)).get();
+	w := ref Wrap(array[] of {ref Box(13), ref Box(29)});
+	v2 := w.items[1].get();
+	raise "v=" + string v1 + "," + string v2;
+}
+"#,
+    );
+    assert_raises(out, "v=7,29");
+}
+
+#[test]
+fn adt_method_on_tuple_destructured_values_and_tuple_list_hd() {
+    let out = run_src(
+        r#"implement T;
+Box: adt {
+	v: int;
+	get: fn(b: self ref Box): int;
+	pair: fn(b: self ref Box, tag: int): (int, ref Box);
+};
+Box.get(b: self ref Box): int
+{
+	return b.v;
+}
+Box.pair(b: self ref Box, tag: int): (int, ref Box)
+{
+	return (tag, ref Box(b.v + tag));
+}
+make_pair(n: int): (int, ref Box)
+{
+	return (n, ref Box(n * 3));
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	(t1, b1) := make_pair(4);
+	(t2, b2) := b1.pair(5);
+	lst: list of (int, ref Box) = nil;
+	lst = (8, ref Box(42)) :: lst;
+	(t3, b3) := hd lst;
+	raise "v=" + string t1 + ":" + string b1.get()
+		+ "," + string t2 + ":" + string b2.get()
+		+ "," + string t3 + ":" + string b3.get();
+}
+"#,
+    );
+    assert_raises(out, "v=4:12,5:17,8:42");
+}
+
+#[test]
+fn adt_method_on_pick_variant_and_chained_downcast() {
+    let out = run_src(
+        r#"implement T;
+Val: adt {
+	vint: fn(v: self ref Val): ref Val.Vint;
+	kind: fn(v: self ref Val): int;
+	pick {
+	Vint =>
+		x: int;
+	Vstr =>
+		s: string;
+	}
+};
+Val.vint(v: self ref Val): ref Val.Vint
+{
+	pick p := v {
+	Vint =>
+		return p;
+	}
+	return nil;
+}
+Val.kind(v: self ref Val): int
+{
+	pick p := v {
+	Vint =>
+		return p.x + 1;
+	Vstr =>
+		return len p.s;
+	}
+	return -1;
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	args: list of ref Val = ref Val.Vint(41) :: ref Val.Vstr("abc") :: nil;
+	a := (hd args).vint().x;
+	v := ref Val.Vint(10);
+	b := v.kind();
+	raise "a=" + string a + " b=" + string b;
+}
+"#,
+    );
+    assert_raises(out, "a=41 b=11");
+}
+
+#[test]
+fn adt_local_type_does_not_leak_across_functions() {
+    let out = run_src(
+        r#"implement T;
+Alpha: adt {
+	a: int;
+	val: fn(x: self ref Alpha): int;
+};
+Beta: adt {
+	pad: int;
+	b: int;
+	val: fn(x: self ref Beta): int;
+};
+Alpha.val(x: self ref Alpha): int { return x.a; }
+Beta.val(x: self ref Beta): int { return x.b; }
+g: ref Alpha;
+f1(): int
+{
+	g := ref Beta(99, 22);
+	return g.val();
+}
+f2(): int
+{
+	return g.val();
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	g = ref Alpha(11);
+	v1 := f1();
+	v2 := f2();
+	raise "v=" + string v1 + "," + string v2;
+}
+"#,
+    );
+    assert_raises(out, "v=22,11");
+}
+
+#[test]
+fn imported_adt_shadows_alphabetically_earlier_interface_while_qualified_keeps_its_own() {
+    let out = run_src(
+        r#"implement T;
+ModA: module {
+	Context: adt {
+		pad_a1: int;
+		pad_a2: int;
+		a: int;
+	};
+};
+ModB: module {
+	Context: adt {
+		pad_b: int;
+		b: int;
+	};
+};
+modb: ModB;
+Context: import modb;
+init(nil: ref Draw->Context, nil: list of string)
+{
+	cb := ref Context(1, 77);
+	ca := ref ModA->Context(2, 3, 33);
+	raise "b=" + string cb.b + " a=" + string ca.a;
+}
+"#,
+    );
+    assert_raises(out, "b=77 a=33");
+}
+
+#[test]
+fn cross_module_adt_static_and_explicit_handle_method_calls() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mod_dir = manifest.join("../../external/inferno-os/module");
+    let bufio_dis = manifest.join("../../external/inferno-os/dis/lib/bufio.dis");
+    let src = format!(
+        r#"implement Main;
+include "sys.m";
+include "draw.m";
+include "bufio.m";
+	bufio: Bufio;
+	Iobuf: import bufio;
+Main: module {{
+	init: fn(nil: ref Draw->Context, nil: list of string);
+}};
+init(nil: ref Draw->Context, nil: list of string)
+{{
+	bufio = load Bufio "{}";
+	b := bufio->sopen("hi");
+	c1 := b.getc();
+	c2 := bufio->b.getc();
+	b.close();
+	raise "c=" + string c1 + "," + string c2;
+}}
+"#,
+        bufio_dis.to_string_lossy()
+    );
+    let opts = ricevm_limbo::CompileOptions {
+        include_paths: vec![mod_dir.to_string_lossy().to_string()],
+    };
+    let module = ricevm_limbo::compile_with_options(&src, "main.b", &opts)
+        .expect("compile cross-module bufio call");
+    let res = ricevm_execute::execute(&module)
+        .expect_err("guest should raise result")
+        .to_string();
+    assert_eq!(
+        res,
+        "thread exited with error: unhandled exception: c=104,105"
+    );
+
+    // Also verify static ADT method through a module handle (`kr->IPint.inttoip(...)`)
+    // compiles to an Mcall against Keyring.
+    let static_src = r#"implement StaticAdt;
+include "sys.m";
+include "draw.m";
+include "keyring.m";
+	kr: Keyring;
+StaticAdt: module {
+	init: fn(nil: ref Draw->Context, nil: list of string);
+};
+init(nil: ref Draw->Context, nil: list of string)
+{
+	kr = load Keyring Keyring->PATH;
+	p := kr->IPint.inttoip(42);
+	bits := p.bits();
+	_ = bits;
+}
+"#;
+    let static_mod = ricevm_limbo::compile_with_options(static_src, "static.b", &opts)
+        .expect("compile kr->IPint.inttoip");
+    assert!(
+        static_mod
+            .imports
+            .iter()
+            .any(|m| m.functions.iter().any(|f| f.name == "IPint.inttoip")),
+        "expected IPint.inttoip in module imports"
+    );
+    assert!(
+        static_mod
+            .imports
+            .iter()
+            .any(|m| m.functions.iter().any(|f| f.name == "IPint.bits")),
+        "expected IPint.bits in module imports"
+    );
+}
+
+// ── Exception handler blocks ────────────────────────────────────
+
+#[test]
+fn exception_handler_catches_exact_match_and_binds_variable() {
+    let out = run_body(
+        r#"
+    res := "none";
+    {
+        raise "boom";
+        res = "after";
+    } exception e {
+    "boom" =>
+        res = "caught:" + e;
+    }
+    raise "res=" + res;
+"#,
+    );
+    assert_raises(out, "res=caught:boom");
+}
+
+#[test]
+fn exception_handler_prefix_wildcard_and_or_patterns() {
+    let out = run_src(
+        r#"implement T;
+test_case(msg: string): string
+{
+	{
+		raise msg;
+	} exception e {
+	"fail:*" =>
+		return "prefix:" + e;
+	"a" or "b" =>
+		return "or:" + e;
+	"err" =>
+		return "exact:" + e;
+	* =>
+		return "wild:" + e;
+	}
+	return "ok";
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	r := test_case("fail:bad")
+		+ "," + test_case("b")
+		+ "," + test_case("err")
+		+ "," + test_case("err:more");
+	raise "r=" + r;
+}
+"#,
+    );
+    assert_raises(out, "r=prefix:fail:bad,or:b,exact:err,wild:err:more");
+}
+
+#[test]
+fn exception_handler_skipped_on_normal_completion() {
+    let out = run_body(
+        r#"
+    x := 10;
+    {
+        x = x + 5;
+    } exception e {
+    * =>
+        x = 999;
+    }
+    raise "x=" + string x;
+"#,
+    );
+    assert_raises(out, "x=15");
+}
+
+#[test]
+fn exception_handler_unwinds_from_called_function() {
+    let out = run_src(
+        r#"implement T;
+boom(n: int): int
+{
+	if (n > 0)
+		raise "fail:deep";
+	return 1;
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	msg := "";
+	{
+		boom(3);
+		msg = "ok";
+	} exception e {
+	"fail:*" =>
+		msg = e;
+	}
+	raise "msg=" + msg;
+}
+"#,
+    );
+    assert_raises(out, "msg=fail:deep");
+}
+
+#[test]
+fn nested_exception_handlers_and_bare_reraise() {
+    let out = run_src(
+        r#"implement T;
+run_case(mode: int): string
+{
+	{
+		{
+			if (mode == 1)
+				raise "inner";
+			if (mode == 2)
+				raise "pass";
+			raise "rethrow";
+		} exception e {
+		"inner" =>
+			return "caught_inner:" + e;
+		"rethrow" =>
+			raise;
+		}
+	} exception outer {
+	* =>
+		return "caught_outer:" + outer;
+	}
+	return "none";
+}
+run_unnamed(): string
+{
+	{
+		{
+			raise "err:unnamed";
+		} exception {
+		"err:*" =>
+			raise;
+		}
+	} exception e {
+	* =>
+		return e;
+	}
+	return "none";
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	res := run_case(1) + "|" + run_case(2) + "|" + run_case(3) + "|" + run_unnamed();
+	raise "res=" + res;
+}
+"#,
+    );
+    assert_raises(
+        out,
+        "res=caught_inner:inner|caught_outer:pass|caught_outer:rethrow|err:unnamed",
+    );
+}
+
+#[test]
+fn named_exception_declaration_is_raised_and_caught() {
+    let out = run_src(
+        r#"implement T;
+Boom: exception;
+init(nil: ref Draw->Context, nil: list of string)
+{
+	got := "";
+	{
+		raise Boom;
+	} exception e {
+	Boom =>
+		got = "caught:" + e;
+	}
+	raise "got=" + got;
+}
+"#,
+    );
+    assert_raises(out, "got=caught:Boom");
+}
+
+#[test]
+fn exception_handler_break_and_continue_control_flow() {
+    let out = run_body(
+        r#"
+    sum := 0;
+    for (i := 0; i < 4; i++) {
+        {
+            if (i == 1)
+                raise "skip";
+            if (i == 2)
+                raise "brk";
+            sum += 10;
+        } exception {
+        "skip" =>
+            continue;
+        "brk" =>
+            sum += 1;
+            break;
+        }
+        sum += 100;
+    }
+    raise "sum=" + string sum;
+"#,
+    );
+    assert_raises(out, "sum=321");
+}
+
+#[test]
+fn exception_variable_shadows_outer_local_without_clobbering_it() {
+    let out = run_body(
+        r#"
+    e := 42;
+    s := "";
+    {
+        raise "hi";
+    } exception e {
+    "hi" =>
+        s = e;
+    }
+    raise "e=" + string e + ",s=" + s;
+"#,
+    );
+    assert_raises(out, "e=42,s=hi");
+}
+
+#[test]
+fn bare_raise_outside_exception_handler_is_compile_error() {
+    let src = "implement T;\ninit(nil: ref Draw->Context, nil: list of string)\n{\n\traise;\n}\n";
+    let err = ricevm_limbo::compile(src, "test.b")
+        .expect_err("bare raise outside exception handler must fail to compile");
+    assert!(
+        err.contains("raise"),
+        "expected diagnostic mentioning raise, got: {err}"
+    );
+}
+
+#[test]
+fn exception_handler_roundtrips_through_dis_binary_and_loader() {
+    let src = r#"implement T;
+init(nil: ref Draw->Context, nil: list of string)
+{
+	a := "";
+	b := "";
+	c := "";
+	{
+	} exception {
+	* =>
+		a = "empty";
+	}
+	{
+		raise "only";
+	} exception e {
+	"only" =>
+		b = e;
+	}
+	{
+		raise "any";
+	} exception e {
+	"other" =>
+		c = "no";
+	* =>
+		c = e;
+	}
+	raise "r=" + a + "," + b + "," + c;
+}
+"#;
+    let bytes = ricevm_limbo::compile_to_bytes(src, "test.b").expect("compile to bytes");
+    let module = ricevm_loader::load(&bytes).expect("load dis bytes");
+    let err = ricevm_execute::execute(&module)
+        .expect_err("guest should raise result")
+        .to_string();
+    assert_eq!(
+        err,
+        "thread exited with error: unhandled exception: r=,only,any"
+    );
+}

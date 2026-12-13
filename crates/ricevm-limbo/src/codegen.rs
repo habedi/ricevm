@@ -132,18 +132,6 @@ fn type_basic(ty: &Type) -> Option<BasicType> {
     }
 }
 
-/// Extract the channel element Type from a VarDecl, if any.
-fn decl_chan_elem_type(v: &VarDecl) -> Option<Type> {
-    match &v.ty {
-        Some(Type::Chan(elem)) | Some(Type::BufChan(_, elem)) => return Some((**elem).clone()),
-        _ => {}
-    }
-    if let Some(Expr::ChanAlloc(ty, _)) = v.init.as_ref() {
-        return Some((**ty).clone());
-    }
-    None
-}
-
 /// Field width and alignment for ADT layout. Matches the reference Limbo
 /// ABI: word/byte/ptr fields are 4-byte sized and 4-byte aligned, and
 /// big/real are 8-byte sized with 8-byte alignment.
@@ -405,18 +393,6 @@ fn unsupported_call_target(callee: &Expr) -> String {
     }
 }
 
-/// The ADT a resolved interface type names, peeling `ref`, `array of` and
-/// `list of` wrappers the way `adt_name_for_type` peels their AST forms.
-fn resolved_adt_name(ty: &ResolvedType) -> Option<String> {
-    match ty {
-        ResolvedType::Adt(name) => Some(name.rsplit('.').next().unwrap_or(name).to_string()),
-        ResolvedType::Ref(inner) | ResolvedType::Array(inner) | ResolvedType::List(inner) => {
-            resolved_adt_name(inner)
-        }
-        _ => None,
-    }
-}
-
 /// Slot width of a resolved interface type.
 fn resolved_num_kind(ty: &ResolvedType) -> NumKind {
     match ty {
@@ -629,6 +605,25 @@ enum TypeKey {
     Block { size: i32, ptr_offsets: Vec<i32> },
     /// A record whose layout is not known. Traced conservatively.
     OpaqueRecord,
+}
+
+/// Snapshot of module-level variable type maps, restored at the start of
+/// each function so local variables of one function never leak into another.
+#[derive(Clone, Default)]
+struct VarTypeSnapshot {
+    local_adt_type: std::collections::HashMap<String, String>,
+    local_array_elem: std::collections::HashMap<String, Type>,
+    local_chan_elem: std::collections::HashMap<String, Type>,
+    local_list_elem: std::collections::HashMap<String, Type>,
+    local_tuple: std::collections::HashMap<String, Vec<Type>>,
+    module_handle_type: std::collections::HashMap<String, String>,
+}
+
+/// Target of an `obj.method(...)` call.
+struct AdtMethodTarget {
+    adt_key: String,
+    receiver: Option<Expr>,
+    explicit_handle: Option<String>,
 }
 
 /// Which operand of an instruction carries a type index.
@@ -844,6 +839,8 @@ pub struct CodeGen {
     /// per message, and a channel that thinks its elements are 4 bytes wide
     /// silently delivers only the first word.
     local_chan_elem: std::collections::HashMap<String, Type>,
+    /// Sidecar map for list locals: name -> element Type.
+    local_list_elem: std::collections::HashMap<String, Type>,
     /// Sidecar map for tuple-typed locals: name -> field types. A tuple lives
     /// inline in the frame as a contiguous block, so this is what says how
     /// wide the local's slot is and where each `.tN` sits inside it.
@@ -889,6 +886,12 @@ pub struct CodeGen {
     /// Sidecar map for ADT-typed locals: local name -> ADT name. Lets Dot
     /// access resolve `local.field` to the right ADT layout.
     local_adt_type: std::collections::HashMap<String, String>,
+    /// Name of the module this file `implement`s, if any.
+    implemented_module: Option<String>,
+    /// Names of ADTs declared directly in this source file.
+    local_adt_names: std::collections::HashSet<String>,
+    /// Snapshot of global-scope variable types, restored per function.
+    global_type_snapshot: Option<VarTypeSnapshot>,
     /// Frame shape for each compiled function, in order: `(size, byte
     /// offsets of the slots known to hold pointers)`.
     func_frames: Vec<(i32, Vec<i32>)>,
@@ -927,6 +930,9 @@ pub struct CodeGen {
     /// Label of the statement currently being generated, consumed by the next
     /// loop/case construct so `break label` can find it.
     pending_label: Option<String>,
+    /// Frame offsets of enclosing `exception` handler slots, innermost last,
+    /// used by bare `raise;` to re-raise the active exception value.
+    exc_slot_stack: Vec<i32>,
 }
 
 impl Default for CodeGen {
@@ -956,6 +962,7 @@ impl CodeGen {
             func_frames: Vec::new(),
             local_array_elem: std::collections::HashMap::new(),
             local_chan_elem: std::collections::HashMap::new(),
+            local_list_elem: std::collections::HashMap::new(),
             local_tuple: std::collections::HashMap::new(),
             pending_call_fixups: Vec::new(),
             adt_layouts: std::collections::HashMap::new(),
@@ -967,6 +974,9 @@ impl CodeGen {
             needed_types: Vec::new(),
             pending_type_fixups: Vec::new(),
             local_adt_type: std::collections::HashMap::new(),
+            implemented_module: None,
+            local_adt_names: std::collections::HashSet::new(),
+            global_type_snapshot: None,
             func_tuple_ret: std::collections::HashMap::new(),
             handlers: Vec::new(),
             globals: Vec::new(),
@@ -978,6 +988,7 @@ impl CodeGen {
             pending_global_inits: Vec::new(),
             loop_stack: Vec::new(),
             pending_label: None,
+            exc_slot_stack: Vec::new(),
         }
     }
 
@@ -989,10 +1000,10 @@ impl CodeGen {
     }
 
     pub fn compile(mut self, file: &SourceFile) -> Result<Module, String> {
-        self.module_name = file
-            .implement
-            .first()
-            .cloned()
+        self.implemented_module = file.implement.first().cloned();
+        self.module_name = self
+            .implemented_module
+            .clone()
             .unwrap_or_else(|| "Unknown".to_string());
 
         self.collect_strings(file);
@@ -1000,6 +1011,7 @@ impl CodeGen {
         // `import` runs before constant folding: an imported constant has to
         // be usable inside another module-level constant expression.
         self.collect_imports(file)?;
+        self.apply_imported_adts();
         // ... and `implement X` puts X's own interface in scope the same way,
         // after explicit imports so an explicit one wins.
         self.bind_implement_scope(file);
@@ -1008,6 +1020,7 @@ impl CodeGen {
         // storage so every function sees the same slot.
         self.collect_consts(file);
         self.collect_globals(file)?;
+        self.global_type_snapshot = Some(self.snapshot_var_types());
 
         // Pre-scan to count functions and allocate type indices
         let funcs: Vec<&FuncDecl> = file
@@ -1022,6 +1035,11 @@ impl CodeGen {
         // actual PC is filled in by gen_func when it lays out the body.
         for func in &funcs {
             let full_name = if let Some(q) = &func.name.qualifier {
+                self.adt_methods
+                    .entry(q.clone())
+                    .or_default()
+                    .entry(func.name.name.clone())
+                    .or_insert_with(|| func.sig.clone());
                 format!("{q}.{}", func.name.name)
             } else {
                 func.name.name.clone()
@@ -1297,18 +1315,62 @@ impl CodeGen {
         }
     }
 
+    /// Strip any `Mod->` prefix and `.Variant` suffix from an ADT key.
+    fn adt_base_name(adt_key: &str) -> &str {
+        let without_mod = adt_key.rsplit_once("->").map(|(_, r)| r).unwrap_or(adt_key);
+        without_mod
+            .split_once('.')
+            .map(|(b, _)| b)
+            .unwrap_or(without_mod)
+    }
+
+    /// The owning interface module of `adt_key`, if it is a foreign ADT.
+    fn adt_owner_module<'a>(&'a self, adt_key: &'a str) -> Option<&'a str> {
+        self.adt_owner
+            .get(adt_key)
+            .map(String::as_str)
+            .or_else(|| adt_key.split_once("->").map(|(m, _)| m))
+    }
+
+    fn snapshot_var_types(&self) -> VarTypeSnapshot {
+        VarTypeSnapshot {
+            local_adt_type: self.local_adt_type.clone(),
+            local_array_elem: self.local_array_elem.clone(),
+            local_chan_elem: self.local_chan_elem.clone(),
+            local_list_elem: self.local_list_elem.clone(),
+            local_tuple: self.local_tuple.clone(),
+            module_handle_type: self.module_handle_type.clone(),
+        }
+    }
+
+    fn restore_var_types(&mut self, snap: &VarTypeSnapshot) {
+        self.local_adt_type = snap.local_adt_type.clone();
+        self.local_array_elem = snap.local_array_elem.clone();
+        self.local_chan_elem = snap.local_chan_elem.clone();
+        self.local_list_elem = snap.local_list_elem.clone();
+        self.local_tuple = snap.local_tuple.clone();
+        self.module_handle_type = snap.module_handle_type.clone();
+    }
+
     /// Walk top-level declarations and module-member declarations to record
     /// every ADT's field layout. Subsequent Dot/Arrow access can then
     /// resolve `obj.field` to the right offset and type.
     fn collect_adts(&mut self, file: &SourceFile) {
         for decl in &file.decls {
             match decl {
-                Decl::Adt(adt) => self.record_adt(adt, None, true),
+                Decl::Adt(adt) => {
+                    self.local_adt_names.insert(adt.name.clone());
+                    self.record_adt(adt, None, None, true);
+                }
                 Decl::Module(m) => {
                     self.module_decls.insert(m.name.clone());
                     for member in &m.members {
                         if let ModuleMember::Adt(adt) = member {
-                            self.record_adt(adt, Some(&m.name.clone()), true);
+                            self.local_adt_names.insert(adt.name.clone());
+                            let owner = (self.implemented_module.as_deref()
+                                != Some(m.name.as_str()))
+                            .then_some(m.name.as_str());
+                            self.record_adt(adt, Some(&m.name), owner, true);
                         }
                     }
                 }
@@ -1318,17 +1380,20 @@ impl CodeGen {
         self.collect_interface_adts(file);
     }
 
-    /// Remember one ADT's field layout and its storage shape. `overwrite`
-    /// distinguishes a declaration in this file, which is authoritative, from
-    /// an interface's, which only fills a name in if it is still free.
-    fn record_adt(&mut self, adt: &AdtDecl, owner: Option<&str>, overwrite: bool) {
-        if !overwrite && self.adt_layouts.contains_key(&adt.name) {
-            return;
-        }
-        self.adt_layouts
-            .insert(adt.name.clone(), compute_adt_layout(adt));
-        self.adt_shapes
-            .insert(adt.name.clone(), compute_adt_shape(adt));
+    /// Remember one ADT's field layout and its storage shape.
+    ///
+    /// When `module_qual` is `Some(m)`, the ADT is always recorded under
+    /// `"{m}->Name"` (and variants `"{m}->Name.Tag"`). The bare name `Name` is
+    /// written when `overwrite_bare` is true or when `Name` is still free.
+    fn record_adt(
+        &mut self,
+        adt: &AdtDecl,
+        module_qual: Option<&str>,
+        owner: Option<&str>,
+        overwrite_bare: bool,
+    ) {
+        let layout = compute_adt_layout(adt);
+        let shape = compute_adt_shape(adt);
         let methods: std::collections::HashMap<String, FuncSig> = adt
             .members
             .iter()
@@ -1337,34 +1402,52 @@ impl CodeGen {
                 _ => None,
             })
             .collect();
-        self.adt_methods.insert(adt.name.clone(), methods.clone());
-        match owner {
-            Some(owner) => {
-                self.adt_owner.insert(adt.name.clone(), owner.to_string());
-            }
-            None => {
-                self.adt_owner.remove(&adt.name);
-            }
+
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(m) = module_qual {
+            keys.push(format!("{m}->{}", adt.name));
         }
-        // Each variant of a tagged ADT is a type of its own: `ref Shape.Circle`
-        // allocates the Circle layout and a `pick` arm reads its fields.
-        // Tags are dense from zero in declaration order, one per name, so
-        // `Square or Rect` numbers both while they share one field layout
-        // (`limbo/types.c:681-717`).
-        let mut tag = 0i32;
-        for (group, case) in adt.pick.iter().flatten().enumerate() {
-            let layout = compute_variant_layout(adt, case);
-            let shape = shape_of(adt_field_base(adt), &layout);
-            for name in &case.tags {
-                let key = format!("{}.{name}", adt.name);
-                self.adt_layouts.insert(key.clone(), layout.clone());
-                self.adt_shapes.insert(key.clone(), shape.clone());
-                self.adt_methods.insert(key.clone(), methods.clone());
-                if let Some(owner) = owner {
-                    self.adt_owner.insert(key.clone(), owner.to_string());
+        if overwrite_bare || !self.adt_layouts.contains_key(&adt.name) {
+            keys.push(adt.name.clone());
+        }
+
+        for base_key in keys {
+            self.adt_layouts.insert(base_key.clone(), layout.clone());
+            self.adt_shapes.insert(base_key.clone(), shape.clone());
+            self.adt_methods.insert(base_key.clone(), methods.clone());
+            match owner {
+                Some(owner) => {
+                    self.adt_owner.insert(base_key.clone(), owner.to_string());
                 }
-                self.adt_variants.insert(key, (tag, group));
-                tag += 1;
+                None => {
+                    self.adt_owner.remove(&base_key);
+                }
+            }
+            // Each variant of a tagged ADT is a type of its own: `ref Shape.Circle`
+            // allocates the Circle layout and a `pick` arm reads its fields.
+            // Tags are dense from zero in declaration order, one per name, so
+            // `Square or Rect` numbers both while they share one field layout
+            // (`limbo/types.c:681-717`).
+            let mut tag = 0i32;
+            for (group, case) in adt.pick.iter().flatten().enumerate() {
+                let vlayout = compute_variant_layout(adt, case);
+                let vshape = shape_of(adt_field_base(adt), &vlayout);
+                for name in &case.tags {
+                    let key = format!("{base_key}.{name}");
+                    self.adt_layouts.insert(key.clone(), vlayout.clone());
+                    self.adt_shapes.insert(key.clone(), vshape.clone());
+                    self.adt_methods.insert(key.clone(), methods.clone());
+                    match owner {
+                        Some(owner) => {
+                            self.adt_owner.insert(key.clone(), owner.to_string());
+                        }
+                        None => {
+                            self.adt_owner.remove(&key);
+                        }
+                    }
+                    self.adt_variants.insert(key, (tag, group));
+                    tag += 1;
+                }
             }
         }
     }
@@ -1401,7 +1484,33 @@ impl CodeGen {
             // The implemented module's own ADTs are compiled here, so they
             // are not foreign: their methods are local functions.
             let owner = (implemented.as_ref() != Some(module)).then_some(module.as_str());
-            self.record_adt(adt, owner, false);
+            self.record_adt(adt, Some(module.as_str()), owner, false);
+        }
+    }
+
+    /// Ensure explicitly imported ADTs (e.g. `Context: import sh;`) overwrite
+    /// bare ADT names that an alphabetically-earlier unrelated interface may
+    /// have claimed first.
+    fn apply_imported_adts(&mut self) {
+        let Some(symtab) = self.symtab.as_ref() else {
+            return;
+        };
+        let mut pairs: Vec<(String, String, AdtDecl)> = Vec::new();
+        for (name, imp) in &self.imported {
+            if self.local_adt_names.contains(name) {
+                continue;
+            }
+            if let Some(m) = &imp.module_type
+                && let Some(adt) = symtab.adt_decls.get(m).and_then(|d| d.get(name))
+            {
+                pairs.push((name.clone(), m.clone(), adt.clone()));
+            }
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, m, adt) in pairs {
+            let owner =
+                (self.implemented_module.as_deref() != Some(m.as_str())).then_some(m.as_str());
+            self.record_adt(&adt, Some(&m), owner, true);
         }
     }
 
@@ -1524,6 +1633,12 @@ impl CodeGen {
                         self.collect_stmt_imports(&arm.body)?;
                     }
                 }
+                Stmt::Except(e) => {
+                    self.collect_stmt_imports(&e.body.stmts)?;
+                    for arm in &e.arms {
+                        self.collect_stmt_imports(&arm.body)?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1605,23 +1720,40 @@ impl CodeGen {
             let implemented = file.implement.first() == Some(&m.name);
             let mut iota = IotaCounter::default();
             for member in &m.members {
-                let ModuleMember::Const(c) = member else {
-                    continue;
-                };
-                let value = self.fold_const(&c.value, iota.next(c.span));
-                self.qualified_consts
-                    .insert(format!("{}->{}", m.name, c.name), value.clone());
-                if implemented {
-                    self.module_consts.insert(c.name.clone(), value);
+                match member {
+                    ModuleMember::Const(c) => {
+                        let value = self.fold_const(&c.value, iota.next(c.span));
+                        self.qualified_consts
+                            .insert(format!("{}->{}", m.name, c.name), value.clone());
+                        if implemented {
+                            self.module_consts.insert(c.name.clone(), value);
+                        }
+                    }
+                    ModuleMember::Exception(exc) if exc.ty.is_none() => {
+                        let value = Ok(ConstVal::Str(exc.name.clone()));
+                        self.qualified_consts
+                            .insert(format!("{}->{}", m.name, exc.name), value.clone());
+                        if implemented {
+                            self.module_consts.insert(exc.name.clone(), value);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
         let mut iota = IotaCounter::default();
         for decl in &file.decls {
-            if let Decl::Const(c) = decl {
-                let value = self.fold_const(&c.value, iota.next(c.span));
-                self.module_consts.insert(c.name.clone(), value);
+            match decl {
+                Decl::Const(c) => {
+                    let value = self.fold_const(&c.value, iota.next(c.span));
+                    self.module_consts.insert(c.name.clone(), value);
+                }
+                Decl::Exception(exc) if exc.ty.is_none() => {
+                    self.module_consts
+                        .insert(exc.name.clone(), Ok(ConstVal::Str(exc.name.clone())));
+                }
+                _ => {}
             }
         }
     }
@@ -1777,8 +1909,6 @@ impl CodeGen {
         let ty = self.infer_decl_type(v);
         let kind = self.decl_num_kind(v);
         let elem_type = decl_array_elem_type(v);
-        let chan_elem_type = decl_chan_elem_type(v);
-        let adt_name = v.ty.as_ref().and_then(Self::adt_name_for_type);
         // A constant initialiser goes straight into the data section;
         // anything else is deferred to the top of the entry function.
         let init = match &v.init {
@@ -1801,14 +1931,10 @@ impl CodeGen {
                     off
                 }
             };
-            if let Some(t) = &elem_type {
-                self.local_array_elem.insert(name.clone(), t.clone());
-            }
-            if let Some(t) = &chan_elem_type {
-                self.local_chan_elem.insert(name.clone(), t.clone());
-            }
-            if let Some(a) = &adt_name {
-                self.local_adt_type.insert(name.clone(), a.clone());
+            if let Some(decl_ty) = &v.ty {
+                self.record_var_type(name, decl_ty, self.implemented_module.clone().as_deref());
+            } else if let Some(expr) = &v.init {
+                self.record_var_type_from_expr(name, expr);
             }
             self.note_module_handle(name, v.ty.as_ref(), v.init.as_ref());
             if init.is_none()
@@ -2089,6 +2215,64 @@ impl CodeGen {
         Ok(())
     }
 
+    /// Emit a typed `Cons*` instruction prepending `head` onto the list in `tail_slot`.
+    fn emit_cons(
+        &mut self,
+        head: &Expr,
+        tail_slot: i32,
+        elem_hint: Option<&Type>,
+    ) -> Result<(), String> {
+        let tuple_layout = self.tuple_layout_of(head).or_else(|| match elem_hint {
+            Some(Type::Tuple(fields)) => Some(compute_tuple_layout(fields)),
+            _ => None,
+        });
+        if let Some(layout) = tuple_layout {
+            let h = self.alloc_temp_block(layout.size);
+            self.gen_expr_to(head, h)?;
+            if layout.ptr_offsets.is_empty() {
+                self.emit(
+                    Opcode::Consm,
+                    op_fp(h),
+                    mid_imm(layout.size),
+                    op_fp(tail_slot),
+                );
+            } else {
+                let at = self.code.len();
+                self.emit(Opcode::Consmp, op_fp(h), mid_imm(0), op_fp(tail_slot));
+                self.need_type(
+                    at,
+                    TypeOperand::Middle,
+                    TypeKey::Block {
+                        size: layout.size,
+                        ptr_offsets: layout.ptr_offsets,
+                    },
+                );
+            }
+            return Ok(());
+        }
+        let resolved_hint =
+            elem_hint.map(|t| self.resolve_type_alias(t, self.implemented_module.as_deref()));
+        let (kind, op) = match resolved_hint.as_ref() {
+            Some(Type::Basic(BasicType::Big)) => (NumKind::Big, Opcode::Consl),
+            Some(Type::Basic(BasicType::Real)) => (NumKind::Real, Opcode::Consf),
+            Some(Type::Basic(BasicType::Byte)) => (NumKind::Word, Opcode::Consb),
+            Some(Type::Basic(BasicType::Int)) => (NumKind::Word, Opcode::Consw),
+            Some(_) => (NumKind::Word, Opcode::Consp),
+            None => match self.infer_num_kind(head) {
+                NumKind::Big => (NumKind::Big, Opcode::Consl),
+                NumKind::Real => (NumKind::Real, Opcode::Consf),
+                NumKind::Word => match self.infer_expr_type(head) {
+                    ValType::Word => (NumKind::Word, Opcode::Consw),
+                    _ => (NumKind::Word, Opcode::Consp),
+                },
+            },
+        };
+        let h = self.alloc_temp_for(kind);
+        self.gen_expr_to_kind(head, h, kind)?;
+        self.emit(op, op_fp(h), mid_unused(), op_fp(tail_slot));
+        Ok(())
+    }
+
     /// Look up `(field_offset, field_type)` for `adt_name.field_name`.
     fn adt_field_info(&self, adt_name: &str, field_name: &str) -> Option<(i32, Type)> {
         let layout = self.adt_layouts.get(adt_name)?;
@@ -2096,6 +2280,129 @@ impl CodeGen {
             .iter()
             .find(|(n, _, _)| n == field_name)
             .map(|(_, t, off)| (*off, t.clone()))
+    }
+
+    /// Resolve a `Type::Named` type alias through `symtab.type_aliases`,
+    /// bounded to 8 hops to avoid cycles.
+    fn resolve_type_alias(&self, ty: &Type, ctx_mod: Option<&str>) -> Type {
+        let mut cur = ty.clone();
+        for _ in 0..8 {
+            let Type::Named(qn) = &cur else {
+                break;
+            };
+            let Some(symtab) = self.symtab.as_ref() else {
+                break;
+            };
+            let resolved = if let Some(q) = &qn.qualifier {
+                let iface = self
+                    .module_handle_type
+                    .get(q)
+                    .map(String::as_str)
+                    .unwrap_or(q.as_str());
+                symtab.type_aliases.get(iface).and_then(|m| m.get(&qn.name))
+            } else {
+                ctx_mod
+                    .and_then(|m| symtab.type_aliases.get(m).and_then(|t| t.get(&qn.name)))
+                    .or_else(|| {
+                        self.imported
+                            .get(&qn.name)
+                            .and_then(|imp| imp.module_type.as_deref())
+                            .and_then(|m| symtab.type_aliases.get(m).and_then(|t| t.get(&qn.name)))
+                    })
+                    .or_else(|| {
+                        self.implemented_module
+                            .as_deref()
+                            .and_then(|m| symtab.type_aliases.get(m).and_then(|t| t.get(&qn.name)))
+                    })
+            };
+            let Some(next) = resolved else {
+                break;
+            };
+            cur = next.clone();
+        }
+        cur
+    }
+
+    /// Resolve a type alias and attach `ctx_mod` as qualifier to bare ADT names
+    /// that belong to `ctx_mod` so type information remains self-contained.
+    fn qualify_type_in_module(&self, ty: &Type, ctx_mod: Option<&str>) -> Type {
+        let resolved = self.resolve_type_alias(ty, ctx_mod);
+        match resolved {
+            Type::Ref(inner) => Type::Ref(Box::new(self.qualify_type_in_module(&inner, ctx_mod))),
+            Type::Array(elem) => Type::Array(Box::new(self.qualify_type_in_module(&elem, ctx_mod))),
+            Type::List(elem) => Type::List(Box::new(self.qualify_type_in_module(&elem, ctx_mod))),
+            Type::Chan(elem) => Type::Chan(Box::new(self.qualify_type_in_module(&elem, ctx_mod))),
+            Type::BufChan(sz, elem) => {
+                Type::BufChan(sz, Box::new(self.qualify_type_in_module(&elem, ctx_mod)))
+            }
+            Type::Tuple(fields) => Type::Tuple(
+                fields
+                    .iter()
+                    .map(|f| self.qualify_type_in_module(f, ctx_mod))
+                    .collect(),
+            ),
+            Type::Named(qn) if qn.qualifier.is_none() => {
+                if let Some(m) = ctx_mod
+                    && self.adt_layouts.contains_key(&format!("{m}->{}", qn.name))
+                {
+                    Type::Named(QualName {
+                        qualifier: Some(m.to_string()),
+                        name: qn.name,
+                    })
+                } else {
+                    Type::Named(qn)
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Resolve a Limbo type to the ADT key (`Mod->Adt` or `Adt`) it names,
+    /// peeling `ref` wrappers. Returns `None` for non-`ref` module interfaces.
+    fn resolve_adt_key(&self, ty: &Type, ctx_mod: Option<&str>) -> Option<String> {
+        self.resolve_adt_key_inner(ty, ctx_mod, false)
+    }
+
+    fn resolve_adt_key_inner(
+        &self,
+        ty: &Type,
+        ctx_mod: Option<&str>,
+        under_ref: bool,
+    ) -> Option<String> {
+        let resolved = self.resolve_type_alias(ty, ctx_mod);
+        match resolved {
+            Type::Ref(inner) => self.resolve_adt_key_inner(&inner, ctx_mod, true),
+            Type::Named(qn) => {
+                if let Some(q) = &qn.qualifier {
+                    let iface = self
+                        .module_handle_type
+                        .get(q)
+                        .map(String::as_str)
+                        .unwrap_or(q.as_str());
+                    let mod_key = format!("{iface}->{}", qn.name);
+                    if self.adt_layouts.contains_key(&mod_key) {
+                        return Some(mod_key);
+                    }
+                    let var_key = format!("{q}.{}", qn.name);
+                    if self.adt_layouts.contains_key(&var_key) {
+                        return Some(var_key);
+                    }
+                    Some(qn.name)
+                } else {
+                    if let Some(m) = ctx_mod {
+                        let mod_key = format!("{m}->{}", qn.name);
+                        if self.adt_layouts.contains_key(&mod_key) {
+                            return Some(mod_key);
+                        }
+                    }
+                    if !under_ref && self.is_module_interface_name(&qn.name) {
+                        return None;
+                    }
+                    Some(qn.name)
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Extract the ADT name from a Limbo Type, peeling `ref` wrappers.
@@ -2107,52 +2414,248 @@ impl CodeGen {
         }
     }
 
-    /// Resolve an expression to the ADT name of the value it produces, when
-    /// derivable. Handles Ident lookup and one level of Dot navigation
-    /// (`outer.inner.field` works iff the outer type's `inner` field is
-    /// itself an ADT-typed field).
-    fn adt_name_for_expr(&self, expr: &Expr) -> Option<String> {
-        match expr {
-            Expr::Ident(name, _) => self.local_adt_type.get(name).cloned(),
-            Expr::Dot(inner, field, _) => {
-                let outer = self.adt_name_for_expr(inner)?;
-                let (_, ty) = self.adt_field_info(&outer, field)?;
-                Self::adt_name_for_type(&ty)
-            }
-            // An element of an `array of ref Adt` is that ADT.
-            Expr::Index(arr, _, _) => Self::adt_name_for_type(&self.array_elem_type_for_expr(arr)?),
-            // A message off a `chan of ref Adt` is that ADT, which is what
-            // lets `pick m := <-c` resolve its tags.
-            Expr::Recv(chan, _) => Self::adt_name_for_type(&self.chan_elem_type(chan)?),
-            Expr::Call(_, _, _) => self.adt_name_from_call(expr),
-            _ => None,
-        }
-    }
-
-    /// The ADT a call's declared return type names, when it has one.
-    ///
-    /// Without this, `b := bufio->open(...)` leaves `b` untyped, and every
-    /// `b.field` and `b.method()` after it has nothing to resolve against.
-    fn adt_name_from_call(&self, expr: &Expr) -> Option<String> {
+    /// Declared return `(Type, ctx_mod)` of a call expression, when known.
+    fn call_return_type(&self, expr: &Expr) -> Option<(Type, Option<String>)> {
         let Expr::Call(callee, _, _) = expr else {
             return None;
         };
         match callee.as_ref() {
+            Expr::Ident(name, _) => {
+                if let Some(ret) = self.func_ret_types.get(name) {
+                    let ctx = self.implemented_module.clone();
+                    return Some((self.qualify_type_in_module(ret, ctx.as_deref()), ctx));
+                }
+                let imp = self.imported.get(name)?;
+                let iface = imp.module_type.as_deref()?;
+                let sig = self.symtab.as_ref()?.func_sigs.get(iface)?.get(name)?;
+                let ret = sig.ret.as_ref()?;
+                Some((
+                    self.qualify_type_in_module(ret, Some(iface)),
+                    Some(iface.to_string()),
+                ))
+            }
             Expr::ModQual(module, name, _) => {
                 let Expr::Ident(handle, _) = module.as_ref() else {
                     return None;
                 };
-                match self.handle_member(handle, name) {
-                    Some(Symbol::Func { ty }) => resolved_adt_name(ty.ret.as_deref()?),
+                let iface = self.module_handle_type.get(handle)?;
+                let sig = self.symtab.as_ref()?.func_sigs.get(iface)?.get(name)?;
+                let ret = sig.ret.as_ref()?;
+                Some((
+                    self.qualify_type_in_module(ret, Some(iface)),
+                    Some(iface.clone()),
+                ))
+            }
+            Expr::Dot(obj, method, _) => {
+                let target = self.adt_method_target(obj, method)?;
+                let sig = self.adt_method_sig(&target.adt_key, method)?;
+                let ret = sig.ret.as_ref()?;
+                let ctx = self.adt_owner_module(&target.adt_key).map(str::to_string);
+                Some((self.qualify_type_in_module(ret, ctx.as_deref()), ctx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Infer the Limbo AST `Type` (and optional owning module context) for an expression.
+    fn expr_ast_type(&self, expr: &Expr) -> Option<(Type, Option<String>)> {
+        match expr {
+            Expr::Ident(name, _) => {
+                if let Some(fields) = self.local_tuple.get(name) {
+                    return Some((Type::Tuple(fields.clone()), None));
+                }
+                if let Some(elem) = self.local_array_elem.get(name) {
+                    return Some((Type::Array(Box::new(elem.clone())), None));
+                }
+                if let Some(elem) = self.local_list_elem.get(name) {
+                    return Some((Type::List(Box::new(elem.clone())), None));
+                }
+                if let Some(elem) = self.local_chan_elem.get(name) {
+                    return Some((Type::Chan(Box::new(elem.clone())), None));
+                }
+                if let Some(adt) = self.local_adt_type.get(name) {
+                    let ctx = self.adt_owner_module(adt).map(str::to_string);
+                    let qn = match adt.split_once("->") {
+                        Some((m, rest)) => QualName {
+                            qualifier: Some(m.to_string()),
+                            name: rest.to_string(),
+                        },
+                        None => QualName {
+                            qualifier: None,
+                            name: adt.clone(),
+                        },
+                    };
+                    return Some((Type::Named(qn), ctx));
+                }
+                if let Some(iface) = self.module_handle_type.get(name) {
+                    return Some((
+                        Type::Named(QualName {
+                            qualifier: None,
+                            name: iface.clone(),
+                        }),
+                        None,
+                    ));
+                }
+                None
+            }
+            Expr::DeclAssign(_, rhs, _) | Expr::Assign(_, rhs, _) => self.expr_ast_type(rhs),
+            Expr::Dot(inner, field, _) => {
+                if let Some(n) = tuple_field_index(field)
+                    && let Some(fields) = self.tuple_fields_of(inner)
+                    && let Some((ty, _)) = compute_tuple_layout(&fields).field(n)
+                {
+                    return Some((ty.clone(), None));
+                }
+                let outer = self.adt_name_for_expr(inner)?;
+                let (_, ty) = self.adt_field_info(&outer, field)?;
+                let ctx = self.adt_owner_module(&outer).map(str::to_string);
+                Some((self.qualify_type_in_module(&ty, ctx.as_deref()), ctx))
+            }
+            Expr::Index(arr, _, _) => {
+                let (ty, ctx) = self.expr_ast_type(arr)?;
+                let resolved = self.resolve_type_alias(&ty, ctx.as_deref());
+                match resolved {
+                    Type::Array(elem) => Some((*elem, ctx)),
                     _ => None,
                 }
             }
-            Expr::Dot(obj, method, _) => {
-                let (adt, _) = self.adt_method_target(obj, method)?;
-                Self::adt_name_for_type(self.adt_method_sig(&adt, method)?.ret.as_ref()?)
+            Expr::Slice(arr, _, _, _) => self.expr_ast_type(arr),
+            Expr::Hd(list, _) => {
+                let (ty, ctx) = self.expr_ast_type(list)?;
+                let resolved = self.resolve_type_alias(&ty, ctx.as_deref());
+                match resolved {
+                    Type::List(elem) => Some((*elem, ctx)),
+                    _ => None,
+                }
             }
-            Expr::Ident(name, _) => Self::adt_name_for_type(self.func_ret_types.get(name)?),
+            Expr::Tl(list, _) => self.expr_ast_type(list),
+            Expr::Cons(head, tail, _) => {
+                if let Some((ty, ctx)) = self.expr_ast_type(tail)
+                    && matches!(self.resolve_type_alias(&ty, ctx.as_deref()), Type::List(_))
+                {
+                    return Some((ty, ctx));
+                }
+                let (elem, ctx) = self.expr_ast_type(head)?;
+                Some((Type::List(Box::new(elem)), ctx))
+            }
+            Expr::ListLit(elems, _) => {
+                let (elem, ctx) = self.expr_ast_type(elems.first()?)?;
+                Some((Type::List(Box::new(elem)), ctx))
+            }
+            Expr::Recv(chan, _) => {
+                let (ty, ctx) = self.expr_ast_type(chan)?;
+                let resolved = self.resolve_type_alias(&ty, ctx.as_deref());
+                match resolved {
+                    Type::Chan(elem) | Type::BufChan(_, elem) => Some((*elem, ctx)),
+                    _ => None,
+                }
+            }
+            Expr::Call(_, _, _) => self.call_return_type(expr),
+            Expr::RefAlloc(ty, _, _) => Some((Type::Ref(ty.clone()), None)),
+            Expr::Unary(UnaryOp::Ref, inner, _) => {
+                let ctor = match inner.as_ref() {
+                    Expr::Call(callee, _, _) => self.adt_ctor_name(callee),
+                    other => self.adt_ctor_name(other),
+                };
+                if let Some(adt) = ctor {
+                    let ctx = self.adt_owner_module(&adt).map(str::to_string);
+                    let qn = match adt.split_once("->") {
+                        Some((m, rest)) => QualName {
+                            qualifier: Some(m.to_string()),
+                            name: rest.to_string(),
+                        },
+                        None => QualName {
+                            qualifier: None,
+                            name: adt,
+                        },
+                    };
+                    return Some((Type::Ref(Box::new(Type::Named(qn))), ctx));
+                }
+                let (ty, ctx) = self.expr_ast_type(inner)?;
+                Some((Type::Ref(Box::new(ty)), ctx))
+            }
+            Expr::ArrayAlloc(_, ty, _) | Expr::ArrayLit(_, _, Some(ty), _) => {
+                Some((Type::Array(ty.clone()), None))
+            }
+            Expr::ChanAlloc(ty, _) => Some((Type::Chan(ty.clone()), None)),
+            Expr::Load(ty, _, _) => Some((ty.as_ref().clone(), None)),
+            Expr::Tuple(elems, _) => Some((
+                Type::Tuple(elems.iter().map(|e| self.tuple_field_type(e)).collect()),
+                None,
+            )),
+            Expr::Cast(ty, _, _) => Some((ty.as_ref().clone(), None)),
             _ => None,
+        }
+    }
+
+    /// Resolve an expression to the ADT key (`Mod->Adt` or `Adt`) of the value
+    /// it produces, when derivable.
+    fn adt_name_for_expr(&self, expr: &Expr) -> Option<String> {
+        if let Expr::Ident(name, _) = expr
+            && let Some(adt) = self.local_adt_type.get(name)
+        {
+            return Some(adt.clone());
+        }
+        let (ty, ctx) = self.expr_ast_type(expr)?;
+        self.resolve_adt_key(&ty, ctx.as_deref())
+    }
+
+    /// The element type of the list `expr` denotes, if known.
+    fn list_elem_type_for_expr(&self, expr: &Expr) -> Option<Type> {
+        let (ty, ctx) = self.expr_ast_type(expr)?;
+        match self.resolve_type_alias(&ty, ctx.as_deref()) {
+            Type::List(elem) => Some(*elem),
+            _ => None,
+        }
+    }
+
+    /// Record all type sidecar maps for a variable or parameter declared with `ty`.
+    fn record_var_type(&mut self, name: &str, ty: &Type, ctx_mod: Option<&str>) {
+        if name == "nil" {
+            return;
+        }
+        let resolved = self.qualify_type_in_module(ty, ctx_mod);
+        match &resolved {
+            Type::Tuple(fields) => {
+                self.local_tuple.insert(name.to_string(), fields.clone());
+            }
+            Type::Array(elem) => {
+                self.local_array_elem
+                    .insert(name.to_string(), (**elem).clone());
+            }
+            Type::List(elem) => {
+                self.local_list_elem
+                    .insert(name.to_string(), (**elem).clone());
+            }
+            Type::Chan(elem) | Type::BufChan(_, elem) => {
+                self.local_chan_elem
+                    .insert(name.to_string(), (**elem).clone());
+            }
+            Type::Named(qn)
+                if qn.qualifier.is_none() && self.is_module_interface_name(&qn.name) =>
+            {
+                self.module_handle_type
+                    .insert(name.to_string(), qn.name.clone());
+            }
+            _ => {
+                if let Some(adt) = self.resolve_adt_key(&resolved, ctx_mod) {
+                    self.local_adt_type.insert(name.to_string(), adt);
+                }
+            }
+        }
+    }
+
+    /// Record all type sidecar maps for a variable initialized by `rhs`.
+    fn record_var_type_from_expr(&mut self, name: &str, rhs: &Expr) {
+        if name == "nil" {
+            return;
+        }
+        if let Some((ty, ctx)) = self.expr_ast_type(rhs) {
+            self.record_var_type(name, &ty, ctx.as_deref());
+        } else if let Expr::ArrayLit(_, elems, None, _) = rhs {
+            let kind = self.array_lit_elem_kind(elems, None);
+            self.local_array_elem
+                .insert(name.to_string(), Type::Basic(kind.basic()));
         }
     }
 
@@ -2185,6 +2688,21 @@ impl CodeGen {
             Stmt::Block(b) => {
                 for s in &b.stmts {
                     self.scan_stmt_strings(s);
+                }
+            }
+            Stmt::Except(e) => {
+                for s in &e.body.stmts {
+                    self.scan_stmt_strings(s);
+                }
+                for arm in &e.arms {
+                    for pat in &arm.patterns {
+                        if let ExceptPattern::Expr(expr) = pat {
+                            self.scan_expr_strings(expr);
+                        }
+                    }
+                    for s in &arm.body {
+                        self.scan_stmt_strings(s);
+                    }
                 }
             }
             Stmt::Return(Some(e), _) | Stmt::Raise(Some(e), _) | Stmt::Spawn(e, _) => {
@@ -2368,11 +2886,14 @@ impl CodeGen {
     fn gen_func(&mut self, func: &FuncDecl) -> Result<(), String> {
         let entry_pc = self.code.len();
         self.locals.clear();
+        self.exc_slot_stack.clear();
+        if let Some(snap) = self.global_type_snapshot.clone() {
+            self.restore_var_types(&snap);
+        }
         // Tuple shapes are keyed by name and decide how *wide* a slot is, so
         // one function's `t: (int, int)` must not make another function's
         // `t: int` be read eight bytes at a time. Frame locals are per
         // function; this map has to be too.
-        self.local_tuple.clear();
         self.next_local = 40;
         // Each function gets its own frame layout; without this reset every
         // function's descriptor would carry the running maximum frame size.
@@ -2398,26 +2919,11 @@ impl CodeGen {
                 param_off = align_arg(param_off, param_align);
                 if name != "nil" {
                     self.locals.push((name.clone(), param_off, ty, kind));
-                    if let Type::Tuple(fields) = &param.ty {
-                        self.local_tuple.insert(name.clone(), fields.clone());
-                    }
-                    // Track array params' element Type so indexing into
-                    // them later picks the right Ind/Mov opcode pair, and
-                    // recursive nested types (`array of array of T`) work
-                    // by peeling one layer per Index.
-                    if let Type::Array(elem) = &param.ty {
-                        self.local_array_elem.insert(name.clone(), (**elem).clone());
-                    }
-                    // Same for chan params so Send/Recv on them know the
-                    // element width.
-                    if let Type::Chan(elem) | Type::BufChan(_, elem) = &param.ty {
-                        self.local_chan_elem.insert(name.clone(), (**elem).clone());
-                    }
-                    // ADT-typed params (`p: ref Foo` or `p: Foo`): record the
-                    // ADT name so field access through `p` finds the layout.
-                    if let Some(adt) = Self::adt_name_for_type(&param.ty) {
-                        self.local_adt_type.insert(name.clone(), adt);
-                    }
+                    self.record_var_type(
+                        name,
+                        &param.ty,
+                        self.implemented_module.clone().as_deref(),
+                    );
                     // A module-typed param is a module handle: `f(b: Bufio)`
                     // can call `b->open(...)`.
                     self.note_module_handle(name, Some(&param.ty), None);
@@ -2505,27 +3011,11 @@ impl CodeGen {
         }
     }
 
-    /// Look up an array local's element Type, or None if not an array.
-    fn array_elem_type(&self, name: &str) -> Option<Type> {
-        self.local_array_elem.get(name).cloned()
-    }
-
-    /// Resolve the array element Type for an arr expression. Handles
-    /// `Ident` (look up sidecar) and `Index(inner, _)` (recursively peel
-    /// one layer of nesting); other forms fall back to None.
+    /// Resolve the array element Type for an arr expression.
     fn array_elem_type_for_expr(&self, expr: &Expr) -> Option<Type> {
-        match expr {
-            Expr::Ident(name, _) => self.array_elem_type(name),
-            Expr::Index(inner_arr, _, _) => {
-                // Outer Index returns an element of inner's elem type. If
-                // that elem type is itself `array of X`, we want X.
-                let inner_elem = self.array_elem_type_for_expr(inner_arr)?;
-                if let Type::Array(elem) = inner_elem {
-                    Some(*elem)
-                } else {
-                    None
-                }
-            }
+        let (ty, ctx) = self.expr_ast_type(expr)?;
+        match self.resolve_type_alias(&ty, ctx.as_deref()) {
+            Type::Array(elem) => Some(*elem),
             _ => None,
         }
     }
@@ -2558,14 +3048,11 @@ impl CodeGen {
             Stmt::VarDecl(v) => {
                 let ty = self.infer_decl_type(v);
                 let kind = self.decl_num_kind(v);
-                // If the declared (or inferred) Limbo type is an array,
-                // record its full element Type so nested `array of array
-                // of T` works through recursive peeling.
-                let elem_type = decl_array_elem_type(v);
-                let chan_elem_type = decl_chan_elem_type(v);
-                let adt_name = v.ty.as_ref().and_then(Self::adt_name_for_type);
+                let resolved_decl_ty =
+                    v.ty.as_ref()
+                        .map(|t| self.resolve_type_alias(t, self.implemented_module.as_deref()));
                 for name in &v.names {
-                    match &v.ty {
+                    match &resolved_decl_ty {
                         // A declared tuple type sizes the local by the whole
                         // tuple and records where each `.tN` sits in it.
                         Some(t @ Type::Tuple(_)) => {
@@ -2575,14 +3062,14 @@ impl CodeGen {
                             self.alloc_local(name, ty, kind);
                         }
                     }
-                    if let Some(t) = &elem_type {
-                        self.local_array_elem.insert(name.clone(), t.clone());
-                    }
-                    if let Some(t) = &chan_elem_type {
-                        self.local_chan_elem.insert(name.clone(), t.clone());
-                    }
-                    if let Some(a) = &adt_name {
-                        self.local_adt_type.insert(name.clone(), a.clone());
+                    if let Some(decl_ty) = &v.ty {
+                        self.record_var_type(
+                            name,
+                            decl_ty,
+                            self.implemented_module.clone().as_deref(),
+                        );
+                    } else if let Some(init) = &v.init {
+                        self.record_var_type_from_expr(name, init);
                     }
                     self.note_module_handle(name, v.ty.as_ref(), v.init.as_ref());
                 }
@@ -2649,6 +3136,7 @@ impl CodeGen {
                 Ok(())
             }
             Stmt::Case(s) => self.gen_case(s),
+            Stmt::Except(s) => self.gen_except(s),
             Stmt::Do(s) => self.gen_do(s),
             Stmt::Label(name, inner) => {
                 // The label belongs to the construct it prefixes; the next
@@ -2718,7 +3206,15 @@ impl CodeGen {
             Stmt::Pick(s) => self.gen_pick(s),
             // Unsupported constructs are hard errors: emitting nothing at all
             // would silently drop the statement's behavior.
-            Stmt::Raise(None, _) => Err("bare `raise` (re-raise) is not supported yet".to_string()),
+            Stmt::Raise(None, _) => {
+                let Some(&slot) = self.exc_slot_stack.last() else {
+                    return Err(
+                        "bare `raise` is only valid inside an exception handler".to_string()
+                    );
+                };
+                self.emit(Opcode::Raise, op_fp(slot), mid_unused(), op_unused());
+                Ok(())
+            }
         }
     }
 
@@ -2794,24 +3290,20 @@ impl CodeGen {
 
     /// The element type of the channel `chan` denotes, if it is known.
     fn chan_elem_type(&self, chan: &Expr) -> Option<Type> {
-        match chan {
-            Expr::Ident(name, _) => self.local_chan_elem.get(name).cloned(),
-            Expr::ChanAlloc(ty, _) => Some((**ty).clone()),
-            Expr::Dot(inner, field, _) => self
-                .adt_name_for_expr(inner)
-                .and_then(|a| self.adt_field_info(&a, field))
-                .and_then(|(_, t)| match t {
-                    Type::Chan(e) | Type::BufChan(_, e) => Some(*e),
-                    _ => None,
-                }),
+        let (ty, ctx) = self.expr_ast_type(chan)?;
+        match self.resolve_type_alias(&ty, ctx.as_deref()) {
+            Type::Chan(e) | Type::BufChan(_, e) => Some(*e),
             _ => None,
         }
     }
 
-    /// The type of a tuple element written as an expression. Only two things
-    /// about it matter here — how wide it is, and whether the collector has
-    /// to follow it — so a pointer of any kind is reported as `string`.
+    /// The type of a tuple element written as an expression. Preserves known
+    /// AST types (such as `ref Adt`) so tuple destructuring retains them, and
+    /// falls back to primitive slot width + pointer/word classification.
     fn tuple_field_type(&self, e: &Expr) -> Type {
+        if let Some((ty, _)) = self.expr_ast_type(e) {
+            return ty;
+        }
         // A field that is itself a tuple is as wide as that tuple; calling it
         // one word would let its later fields overwrite the outer tuple's.
         if let Some(fields) = self.tuple_fields_of(e) {
@@ -2831,50 +3323,22 @@ impl CodeGen {
     fn tuple_fields_of(&self, expr: &Expr) -> Option<Vec<Type>> {
         match expr {
             Expr::Tuple(elems, _) => Some(elems.iter().map(|e| self.tuple_field_type(e)).collect()),
-            Expr::Ident(name, _) => self.local_tuple.get(name).cloned(),
-            Expr::Call(callee, _, _) => match callee.as_ref() {
-                Expr::Ident(n, _) => self.func_tuple_ret.get(n).cloned(),
-                _ => None,
-            },
-            Expr::Recv(chan, _) => match self.chan_elem_type(chan) {
-                Some(Type::Tuple(fields)) => Some(fields),
-                _ => None,
-            },
-            Expr::Index(arr, _, _) => match self.array_elem_type_of(arr) {
-                Some(Type::Tuple(fields)) => Some(fields),
-                _ => None,
-            },
-            Expr::Dot(inner, field, _) => {
-                // An ADT field of tuple type, or `.tN` of a tuple whose Nth
-                // field is itself a tuple.
-                if let Some(fields) = self.tuple_fields_of(inner)
-                    && let Some(n) = tuple_field_index(field)
-                {
-                    return match compute_tuple_layout(&fields).field(n) {
-                        Some((Type::Tuple(inner_fields), _)) => Some(inner_fields.clone()),
-                        _ => None,
-                    };
-                }
-                self.adt_name_for_expr(inner)
-                    .and_then(|a| self.adt_field_info(&a, field))
-                    .and_then(|(_, t)| match t {
-                        Type::Tuple(fields) => Some(fields),
-                        _ => None,
-                    })
-            }
             Expr::TupleDeclAssign(_, rhs, _)
             | Expr::DeclAssign(_, rhs, _)
             | Expr::Assign(_, rhs, _) => self.tuple_fields_of(rhs),
-            _ => None,
+            _ => {
+                let (ty, ctx) = self.expr_ast_type(expr)?;
+                match self.resolve_type_alias(&ty, ctx.as_deref()) {
+                    Type::Tuple(fields) => Some(fields),
+                    _ => None,
+                }
+            }
         }
     }
 
     /// The element type of the array `arr` denotes, if it is known.
     fn array_elem_type_of(&self, arr: &Expr) -> Option<Type> {
-        match arr {
-            Expr::Ident(name, _) => self.local_array_elem.get(name).cloned(),
-            _ => None,
-        }
+        self.array_elem_type_for_expr(arr)
     }
 
     fn tuple_layout_of(&self, expr: &Expr) -> Option<TupleLayout> {
@@ -2903,15 +3367,18 @@ impl CodeGen {
     }
 
     /// Declare a local of the given Limbo type, reserving a whole block for a
-    /// tuple and registering its shape so `.tN` and destructuring resolve.
+    /// tuple and registering its shape so `.tN`, destructuring, and ADT/list/
+    /// array/chan sidecars all resolve.
     fn declare_local_of_type(&mut self, name: &str, ty: &Type) -> i32 {
-        if let Type::Tuple(fields) = ty {
+        let resolved = self.resolve_type_alias(ty, self.implemented_module.as_deref());
+        let off = if let Type::Tuple(fields) = &resolved {
             let size = compute_tuple_layout(fields).size;
-            let off = self.alloc_local_block(name, size);
-            self.local_tuple.insert(name.to_string(), fields.clone());
-            return off;
-        }
-        self.alloc_local(name, val_type_of(ty), type_num_kind(ty))
+            self.alloc_local_block(name, size)
+        } else {
+            self.alloc_local(name, val_type_of(&resolved), type_num_kind(&resolved))
+        };
+        self.record_var_type(name, &resolved, self.implemented_module.clone().as_deref());
+        off
     }
 
     /// Write a tuple literal's fields into the block at `dst`.
@@ -3232,7 +3699,7 @@ impl CodeGen {
                     }
                 } else if let Expr::Dot(obj, method, _) = callee.as_ref() {
                     match self.adt_method_target(obj, method) {
-                        Some((adt, _)) => self.adt_method_num_kind(&adt, method),
+                        Some(target) => self.adt_method_num_kind(&target.adt_key, method),
                         None => NumKind::Word,
                     }
                 } else {
@@ -3266,6 +3733,10 @@ impl CodeGen {
                 .adt_name_for_expr(inner)
                 .and_then(|a| self.adt_field_info(&a, field))
                 .map(|(_, t)| type_num_kind(&t))
+                .unwrap_or(NumKind::Word),
+            Expr::Hd(inner, _) => self
+                .list_elem_type_for_expr(inner)
+                .map(|t| type_num_kind(&t))
                 .unwrap_or(NumKind::Word),
             _ => NumKind::Word,
         }
@@ -3331,7 +3802,10 @@ impl CodeGen {
                 }
                 _ => ValType::Word,
             },
-            Expr::Hd(_, _) => ValType::Ptr,
+            Expr::Hd(inner, _) => self
+                .list_elem_type_for_expr(inner)
+                .map(|t| val_type_of(&t))
+                .unwrap_or(ValType::Ptr),
             Expr::Tl(_, _) => ValType::Ptr,
             Expr::Len(_, _) => ValType::Word,
             // ADT field access mirrors the field's declared type.
@@ -3371,7 +3845,7 @@ impl CodeGen {
                 } else if let Expr::Dot(obj, method, _) = callee.as_ref() {
                     match self
                         .adt_method_target(obj, method)
-                        .and_then(|(adt, _)| self.adt_method_sig(&adt, method))
+                        .and_then(|target| self.adt_method_sig(&target.adt_key, method))
                         .and_then(|sig| sig.ret.as_ref())
                     {
                         Some(Type::Basic(
@@ -3381,6 +3855,11 @@ impl CodeGen {
                         Some(_) => ValType::Ptr,
                         None => ValType::Word,
                     }
+                } else if let Expr::Ident(name, _) = callee.as_ref() {
+                    self.func_ret_types
+                        .get(name)
+                        .map(val_type_of)
+                        .unwrap_or(ValType::Word)
                 } else {
                     ValType::Word
                 }
@@ -3804,6 +4283,164 @@ impl CodeGen {
         }
         // `break` in an arm lands here too; `continue` never targets an `alt`.
         self.pop_loop(end_pc, end_pc);
+        Ok(())
+    }
+
+    fn gen_except(&mut self, s: &ExceptStmt) -> Result<(), String> {
+        let begin_pc = self.code.len() as i32;
+        for stmt in &s.body.stmts {
+            self.gen_stmt(stmt)?;
+        }
+        let end_pc = self.code.len() as i32;
+
+        let skip_jmp = self.code.len();
+        self.emit(Opcode::Jmp, op_unused(), mid_unused(), op_imm(0));
+
+        let exc_slot = self.alloc_temp();
+        // Record a synthetic pointer slot in `self.locals` so `frame_ptrs`
+        // traces `exc_slot` even when the handler is unnamed or shadows a local.
+        self.locals.push((
+            format!("__exc_{exc_slot}"),
+            exc_slot,
+            ValType::Ptr,
+            NumKind::Word,
+        ));
+
+        let saved_local = s.var.as_ref().map(|var_name| {
+            let prev_locals: Vec<(usize, (String, i32, ValType, NumKind))> = self
+                .locals
+                .iter()
+                .enumerate()
+                .filter(|(_, (n, _, _, _))| n == var_name)
+                .map(|(i, e)| (i, e.clone()))
+                .collect();
+            self.locals.retain(|(n, _, _, _)| n != var_name);
+            self.locals
+                .push((var_name.clone(), exc_slot, ValType::Ptr, NumKind::Word));
+            let prev_adt = self.local_adt_type.remove(var_name);
+            let prev_arr = self.local_array_elem.remove(var_name);
+            let prev_chan = self.local_chan_elem.remove(var_name);
+            let prev_list = self.local_list_elem.remove(var_name);
+            let prev_tuple = self.local_tuple.remove(var_name);
+            let prev_mod = self.module_handle_type.remove(var_name);
+            (
+                var_name.clone(),
+                prev_locals,
+                prev_adt,
+                prev_arr,
+                prev_chan,
+                prev_list,
+                prev_tuple,
+                prev_mod,
+            )
+        });
+
+        self.exc_slot_stack.push(exc_slot);
+        self.push_loop(false);
+
+        let mut named_cases: Vec<ricevm_core::ExceptionCase> = Vec::new();
+        let mut wildcard_pc: Option<i32> = None;
+        let mut end_jmps: Vec<usize> = Vec::new();
+
+        let arms_res: Result<(), String> = (|| {
+            for arm in &s.arms {
+                let arm_pc = self.code.len() as i32;
+                for pat in &arm.patterns {
+                    match pat {
+                        ExceptPattern::Wildcard => {
+                            if wildcard_pc.is_some() {
+                                return Err(
+                                    "an `exception` handler may have only one `*` arm".to_string()
+                                );
+                            }
+                            wildcard_pc = Some(arm_pc);
+                        }
+                        ExceptPattern::Expr(expr) => {
+                            let pat_str = match expr {
+                                Expr::StringLit(lit, _) => lit.clone(),
+                                _ => match self.fold_const(expr, 0) {
+                                    Ok(ConstVal::Str(lit)) => lit,
+                                    _ => {
+                                        return Err(
+                                            "exception handler pattern must be a string constant or `*`"
+                                                .to_string(),
+                                        );
+                                    }
+                                },
+                            };
+                            named_cases.push(ricevm_core::ExceptionCase {
+                                name: Some(pat_str),
+                                pc: arm_pc,
+                            });
+                        }
+                    }
+                }
+                for stmt in &arm.body {
+                    self.gen_stmt(stmt)?;
+                }
+                end_jmps.push(self.code.len());
+                self.emit(Opcode::Jmp, op_unused(), mid_unused(), op_imm(0));
+            }
+            Ok(())
+        })();
+
+        self.exc_slot_stack.pop();
+        if let Some((
+            var_name,
+            prev_locals,
+            prev_adt,
+            prev_arr,
+            prev_chan,
+            prev_list,
+            prev_tuple,
+            prev_mod,
+        )) = saved_local
+        {
+            self.locals.retain(|(n, _, _, _)| n != &var_name);
+            for (_, entry) in prev_locals {
+                self.locals.push(entry);
+            }
+            if let Some(v) = prev_adt {
+                self.local_adt_type.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_arr {
+                self.local_array_elem.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_chan {
+                self.local_chan_elem.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_list {
+                self.local_list_elem.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_tuple {
+                self.local_tuple.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_mod {
+                self.module_handle_type.insert(var_name, v);
+            }
+        }
+
+        let after_pc = self.code.len() as i32;
+        self.code[skip_jmp].destination = op_imm(after_pc);
+        for j in end_jmps {
+            self.code[j].destination = op_imm(after_pc);
+        }
+        self.pop_loop(after_pc, after_pc);
+        arms_res?;
+
+        if begin_pc < end_pc {
+            named_cases.push(ricevm_core::ExceptionCase {
+                name: None,
+                pc: wildcard_pc.unwrap_or(-1),
+            });
+            self.handlers.push(ricevm_core::Handler {
+                exception_offset: exc_slot,
+                begin_pc,
+                end_pc,
+                type_descriptor: None,
+                cases: named_cases,
+            });
+        }
         Ok(())
     }
 
@@ -4333,48 +4970,7 @@ impl CodeGen {
                     return self.gen_expr_to(rhs, off);
                 }
                 let off = self.alloc_local(name, ty, kind);
-                // Capture array element type when the rhs is `array[N] of T`
-                // so subsequent indexing picks the right opcode pair.
-                match rhs.as_ref() {
-                    Expr::ArrayAlloc(_, ty, _) | Expr::ArrayLit(_, _, Some(ty), _) => {
-                        self.local_array_elem
-                            .insert(name.to_string(), (**ty).clone());
-                    }
-                    // An untyped literal still fixes an element width; reading
-                    // a byte-packed array with word loads returns its
-                    // neighbours' bytes.
-                    Expr::ArrayLit(_, elems, None, _) => {
-                        let kind = self.array_lit_elem_kind(elems, None);
-                        self.local_array_elem
-                            .insert(name.to_string(), Type::Basic(kind.basic()));
-                    }
-                    _ => {}
-                }
-                // Same for a channel, so Send/Recv and `alt` move a whole
-                // message rather than a word. `c := chan of T` is the common
-                // case, but a channel that arrives through another variable
-                // (`r := dummy`, `r = f.read`) carries its element type just
-                // as much.
-                if let Some(elem) = self.chan_elem_type(rhs) {
-                    self.local_chan_elem.insert(name.to_string(), elem);
-                }
-                // ADT inference: the parser emits `ref Foo(...)` as
-                // `Unary(Ref, Call(Ident(Foo), args))`, not RefAlloc. Detect
-                // both shapes so DeclAssign records the ADT name.
-                let adt_from_rhs = match rhs.as_ref() {
-                    Expr::RefAlloc(ty, _, _) => Self::adt_name_for_type(ty),
-                    // `ref Adt(...)`, `ref Mod->Adt(...)` and the bare
-                    // `ref Adt` form all name the ADT the local holds.
-                    Expr::Unary(UnaryOp::Ref, inner, _) => match inner.as_ref() {
-                        Expr::Call(callee, _, _) => self.adt_ctor_name(callee),
-                        other => self.adt_ctor_name(other),
-                    },
-                    // A call's declared return type names the ADT too.
-                    other => self.adt_name_from_call(other),
-                };
-                if let Some(a) = adt_from_rhs {
-                    self.local_adt_type.insert(name.to_string(), a);
-                }
+                self.record_var_type_from_expr(name, rhs);
                 // `b := load Bufio Bufio->PATH;` declares a module handle.
                 self.note_module_handle(name, None, Some(rhs));
                 self.gen_expr_to(rhs, off)
@@ -4549,7 +5145,40 @@ impl CodeGen {
             Expr::Hd(inner, _) => {
                 let tmp = self.alloc_temp();
                 self.gen_expr_to(inner, tmp)?;
-                self.emit(Opcode::Headp, op_fp(tmp), mid_unused(), op_fp(dst));
+                match self.list_elem_type_for_expr(inner) {
+                    Some(Type::Tuple(fields)) => {
+                        let layout = compute_tuple_layout(&fields);
+                        if layout.ptr_offsets.is_empty() {
+                            self.emit(Opcode::Headm, op_fp(tmp), mid_imm(layout.size), op_fp(dst));
+                        } else {
+                            let at = self.code.len();
+                            self.emit(Opcode::Headmp, op_fp(tmp), mid_imm(0), op_fp(dst));
+                            self.need_type(
+                                at,
+                                TypeOperand::Middle,
+                                TypeKey::Block {
+                                    size: layout.size,
+                                    ptr_offsets: layout.ptr_offsets,
+                                },
+                            );
+                        }
+                    }
+                    Some(Type::Basic(BasicType::Big)) => {
+                        self.emit(Opcode::Headl, op_fp(tmp), mid_unused(), op_fp(dst));
+                    }
+                    Some(Type::Basic(BasicType::Real)) => {
+                        self.emit(Opcode::Headf, op_fp(tmp), mid_unused(), op_fp(dst));
+                    }
+                    Some(Type::Basic(BasicType::Byte)) => {
+                        self.emit(Opcode::Headb, op_fp(tmp), mid_unused(), op_fp(dst));
+                    }
+                    Some(Type::Basic(BasicType::Int)) => {
+                        self.emit(Opcode::Headw, op_fp(tmp), mid_unused(), op_fp(dst));
+                    }
+                    _ => {
+                        self.emit(Opcode::Headp, op_fp(tmp), mid_unused(), op_fp(dst));
+                    }
+                }
                 Ok(())
             }
             Expr::Tl(inner, _) => {
@@ -4579,11 +5208,10 @@ impl CodeGen {
                 Ok(())
             }
             Expr::Cons(head, tail, _) => {
-                let h = self.alloc_temp();
+                let elem_hint = self.list_elem_type_for_expr(tail);
                 let t = self.alloc_temp();
-                self.gen_expr_to(head, h)?;
                 self.gen_expr_to(tail, t)?;
-                self.emit(Opcode::Consp, op_fp(h), mid_unused(), op_fp(t));
+                self.emit_cons(head, t, elem_hint.as_ref())?;
                 if t != dst {
                     self.emit(Opcode::Movp, op_fp(t), mid_unused(), op_fp(dst));
                 }
@@ -4756,7 +5384,9 @@ impl CodeGen {
                 self.gen_array_literal(size.as_deref(), elems, ty.as_deref(), dst)
             }
             Expr::RefAlloc(ty, args, _) => {
-                let name = Self::adt_name_for_type(ty).unwrap_or_default();
+                let name = self
+                    .resolve_adt_key(ty, self.implemented_module.as_deref())
+                    .unwrap_or_default();
                 self.gen_record_alloc(&name, args, dst)
             }
             Expr::Dot(inner, field, _) => {
@@ -4878,9 +5508,7 @@ impl CodeGen {
                 // Build in reverse: nil, cons(e3, nil), cons(e2, ...), cons(e1, ...)
                 self.emit(Opcode::Movw, op_imm(0), mid_unused(), op_fp(dst)); // nil
                 for elem in elems.iter().rev() {
-                    let elem_tmp = self.alloc_temp();
-                    self.gen_expr_to(elem, elem_tmp)?;
-                    self.emit(Opcode::Consp, op_fp(elem_tmp), mid_unused(), op_fp(dst));
+                    self.emit_cons(elem, dst, None)?;
                 }
                 Ok(())
             }
@@ -5644,14 +6272,52 @@ impl CodeGen {
         })
     }
 
-    /// The ADT an `obj.method(...)` callee refers to, and whether `obj` is a
-    /// value to pass as the receiver.
-    ///
-    /// `p.sum(...)` names the ADT of `p` and passes `p`; `Point.make(...)`
-    /// names the ADT directly and passes nothing.
-    fn adt_method_target(&self, obj: &Expr, method: &str) -> Option<(String, bool)> {
+    /// The ADT an `obj.method(...)` callee refers to, whether `obj` is a
+    /// value to pass as the receiver, and any explicit module handle (`m->...`).
+    fn adt_method_target(&self, obj: &Expr, method: &str) -> Option<AdtMethodTarget> {
+        if let Expr::ModQual(module, target_name, _) = obj
+            && let Expr::Ident(handle, _) = module.as_ref()
+        {
+            let iface = self.module_handle_type.get(handle).cloned();
+            let qual_key = iface.as_ref().map(|i| format!("{i}->{target_name}"));
+            let static_key = qual_key
+                .as_ref()
+                .filter(|k| {
+                    self.adt_methods
+                        .get(*k)
+                        .is_some_and(|m| m.contains_key(method))
+                })
+                .cloned()
+                .or_else(|| {
+                    self.adt_methods
+                        .get(target_name)
+                        .is_some_and(|m| m.contains_key(method))
+                        .then(|| target_name.clone())
+                });
+            if let Some(adt_key) = static_key
+                && let Some(sig) = self.adt_methods.get(&adt_key).and_then(|m| m.get(method))
+                && (self.lookup_var(target_name).is_none()
+                    || sig.params.first().is_none_or(|p| !p.is_self))
+            {
+                return Some(AdtMethodTarget {
+                    adt_key,
+                    receiver: None,
+                    explicit_handle: Some(handle.clone()),
+                });
+            }
+            if let Some(adt_key) = self.local_adt_type.get(target_name).cloned()
+                && let Some(sig) = self.adt_methods.get(&adt_key).and_then(|m| m.get(method))
+            {
+                let takes_self = sig.params.first().is_some_and(|p| p.is_self);
+                return Some(AdtMethodTarget {
+                    adt_key,
+                    receiver: takes_self.then(|| Expr::Ident(target_name.clone(), Span::default())),
+                    explicit_handle: Some(handle.clone()),
+                });
+            }
+            return None;
+        }
         if let Expr::Ident(name, _) = obj
-            && self.adt_methods.contains_key(name)
             && self
                 .adt_methods
                 .get(name)
@@ -5659,12 +6325,20 @@ impl CodeGen {
             && self.lookup_var(name).is_none()
         {
             // `Adt.method(...)` — the ADT named directly, no receiver.
-            return Some((name.clone(), false));
+            return Some(AdtMethodTarget {
+                adt_key: name.clone(),
+                receiver: None,
+                explicit_handle: None,
+            });
         }
-        let adt = self.adt_name_for_expr(obj)?;
-        let sig = self.adt_methods.get(&adt)?.get(method)?;
+        let adt_key = self.adt_name_for_expr(obj)?;
+        let sig = self.adt_methods.get(&adt_key)?.get(method)?;
         let takes_self = sig.params.first().is_some_and(|p| p.is_self);
-        Some((adt, takes_self))
+        Some(AdtMethodTarget {
+            adt_key,
+            receiver: takes_self.then(|| obj.clone()),
+            explicit_handle: None,
+        })
     }
 
     /// Lower `obj.method(args)`.
@@ -5681,27 +6355,46 @@ impl CodeGen {
         args: &[Expr],
         result_dst: Option<i32>,
     ) -> Result<(), String> {
-        let Some((adt, takes_self)) = self.adt_method_target(obj, method) else {
+        let Some(target) = self.adt_method_target(obj, method) else {
             return Err(unsupported_call_target(&Expr::Dot(
                 Box::new(obj.clone()),
                 method.to_string(),
                 Span::default(),
             )));
         };
-        let entry = format!("{adt}.{method}");
+        let base = Self::adt_base_name(&target.adt_key);
+        let entry = format!("{base}.{method}");
         let mut full_args: Vec<Expr> = Vec::with_capacity(args.len() + 1);
-        if takes_self {
-            full_args.push(obj.clone());
+        if let Some(recv) = target.receiver {
+            full_args.push(recv);
         }
         full_args.extend_from_slice(args);
 
-        if self.func_table.iter().any(|(n, _, _, _)| n == &entry) {
+        if target.explicit_handle.is_none()
+            && self.func_table.iter().any(|(n, _, _, _)| n == &entry)
+        {
             return self.gen_local_call(&entry, &full_args, result_dst);
         }
-        let Some(owner) = self.adt_owner.get(&adt).cloned() else {
+        let ret_kind = self.adt_method_num_kind(&target.adt_key, method);
+        if let Some(handle) = target.explicit_handle {
+            let owner = self
+                .module_handle_type
+                .get(&handle)
+                .cloned()
+                .or_else(|| self.adt_owner_module(&target.adt_key).map(str::to_string))
+                .ok_or_else(|| {
+                    format!("cannot call `{entry}` through `{handle}`: unknown interface")
+                })?;
+            let Some((slot, ..)) = self.lookup_var(&handle) else {
+                return Err(format!("cannot call `{entry}`: `{handle}` has no storage"));
+            };
+            return self.emit_module_call(slot, &owner, &entry, &full_args, result_dst, ret_kind);
+        }
+        let Some(owner) = self.adt_owner_module(&target.adt_key).map(str::to_string) else {
             return Err(format!(
-                "`{entry}` is declared but not defined, and `{adt}` belongs to no interface this \
-                 file can see"
+                "`{entry}` is declared but not defined, and `{}` belongs to no interface this \
+                 file can see",
+                target.adt_key
             ));
         };
         let Some(handle) = self.handle_for_interface(&owner) else {
@@ -5713,7 +6406,6 @@ impl CodeGen {
         let Some((slot, ..)) = self.lookup_var(&handle) else {
             return Err(format!("cannot call `{entry}`: `{handle}` has no storage"));
         };
-        let ret_kind = self.adt_method_num_kind(&adt, method);
         self.emit_module_call(slot, &owner, &entry, &full_args, result_dst, ret_kind)
     }
 
@@ -5756,12 +6448,24 @@ impl CodeGen {
             let key = format!("{adt}.{variant}");
             return self.adt_variants.contains_key(&key).then_some(key);
         }
-        let name = match expr {
-            Expr::Ident(name, _) => name,
-            Expr::ModQual(_, name, _) => name,
-            _ => return None,
-        };
-        self.adt_layouts.contains_key(name).then(|| name.clone())
+        match expr {
+            Expr::Ident(name, _) => self.adt_layouts.contains_key(name).then(|| name.clone()),
+            Expr::ModQual(module, name, _) => {
+                if let Expr::Ident(handle_or_mod, _) = module.as_ref() {
+                    let iface = self
+                        .module_handle_type
+                        .get(handle_or_mod)
+                        .map(String::as_str)
+                        .unwrap_or(handle_or_mod.as_str());
+                    let qual = format!("{iface}->{name}");
+                    if self.adt_layouts.contains_key(&qual) {
+                        return Some(qual);
+                    }
+                }
+                self.adt_layouts.contains_key(name).then(|| name.clone())
+            }
+            _ => None,
+        }
     }
 
     /// The tag of the variant `expr` names, for the constant-folded
@@ -5782,7 +6486,20 @@ impl CodeGen {
     fn adt_variant_owner(&self, expr: &Expr) -> Option<String> {
         match expr {
             Expr::Ident(name, _) if self.lookup_var(name).is_none() => Some(name.clone()),
-            Expr::ModQual(_, name, _) => Some(name.clone()),
+            Expr::ModQual(module, name, _) => {
+                if let Expr::Ident(handle_or_mod, _) = module.as_ref() {
+                    let iface = self
+                        .module_handle_type
+                        .get(handle_or_mod)
+                        .map(String::as_str)
+                        .unwrap_or(handle_or_mod.as_str());
+                    let qual = format!("{iface}->{name}");
+                    if self.adt_layouts.contains_key(&qual) {
+                        return Some(qual);
+                    }
+                }
+                Some(name.clone())
+            }
             _ => None,
         }
     }

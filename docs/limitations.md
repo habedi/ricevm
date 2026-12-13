@@ -42,9 +42,8 @@ The built-in Limbo compiler (`ricevm-limbo`) handles a large subset of the langu
   produce results.
 - Array-of-channels `alt` guards: an `alt` arm can receive from a single channel, but not from an array of channels.
   The alt table the VM reads has no way to express that form.
-- No exception handler block codegen: `raise` works, but `{ ... } exception { ... }` blocks do not generate handler table entries.
-- ADT function member calls through a receiver the compiler cannot type, such as one reached through `hd list`, are a
-  compile error. This is the largest remaining gap.
+- Parameterized exception handler codegen: `{ ... } exception [e] { ... }` blocks, string/wildcard patterns, bare `raise;`, and simple `exception` declarations are supported, while typed/parameterized exception values are not yet supported.
+- Remaining ADT function member calls: inferred receivers (`hd list`, aliases, array elements, ADT fields, constructors, tuple destructuring, and `mod->x.f()`) are supported, leaving 24 corpus files that still fail on polymorphic `fn[T]` receivers or inline value-ADT constructors.
 - Cyclic ADT references: standard ADTs with int, byte, big, real, string, list, ref, and array fields work end-to-end (including correct
   field offsets, kind-matched moves, and nested access), and so do tagged ADTs with `pick`. Cyclic ADT references are not yet supported.
 - Field-access heuristics for unknown ADTs: when the compiler cannot resolve a value's ADT (for example, fields read off an opaque module return),
@@ -62,7 +61,7 @@ The 104 faults and 8 timeouts are concentrated in the subsystems that need a dis
 This counts programs that start and do not fault, which is a floor rather than a guarantee. Note that a program can run
 to completion and still print the wrong thing.
 
-The built-in compiler parses 159/159 (100%) of Inferno `cmd/` source files and compiles 98 of them, or 356 of the 945
+The built-in compiler parses 159/159 (100%) of top-level Inferno `cmd/` source files and compiles 210 of the 347 `.b` files under `cmd/`, or 518 of the 945
 `.b` files under `appl/` when measured with `-I external/inferno-os/module`. An earlier figure of 155/159 counted
 programs that compiled only because unresolved names lowered to a zero and unsupported statements emitted nothing;
 those are diagnostics now, so the count is lower and means more. See the roadmap for the breakdown of what remains.

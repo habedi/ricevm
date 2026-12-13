@@ -269,6 +269,18 @@ fn keyring_return_zero(vm: &mut VmState<'_>) -> Result<(), ExecError> {
     Ok(())
 }
 
+/// Reference `ematch` semantics (`emu/port/exception.c:11-28`): exact match,
+/// or prefix match when `pat` ends with `*`.
+fn exception_matches(pat: &str, msg: &str) -> bool {
+    if pat == msg {
+        return true;
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        return msg.starts_with(prefix);
+    }
+    false
+}
+
 impl<'m> VmState<'m> {
     pub fn new(module: &'m Module) -> Result<Self, ExecError> {
         Self::with_args(module, Vec::new())
@@ -742,6 +754,9 @@ impl<'m> VmState<'m> {
                     self.frames.pop()?;
                 }
                 self.next_pc = handler_pc;
+                if str_id != heap::NIL && self.heap.contains(str_id) {
+                    self.heap.inc_ref(str_id);
+                }
                 let off = self.frames.current_data_offset() + exception_offset;
                 if off + 4 <= self.frames.data.len() {
                     memory::write_word(&mut self.frames.data, off, str_id as Word);
@@ -776,7 +791,7 @@ impl<'m> VmState<'m> {
             }
             for case in &handler.cases {
                 let matches = match &case.name {
-                    Some(name) => msg.starts_with(name.as_str()),
+                    Some(name) => exception_matches(name, msg),
                     None => true, // wildcard
                 };
                 if matches {
@@ -1603,7 +1618,7 @@ mod tests {
                 end_pc: 10,
                 type_descriptor: None,
                 cases: vec![ExceptionCase {
-                    name: Some("file".to_string()),
+                    name: Some("file*".to_string()),
                     pc: 42,
                 }],
             }],
@@ -1700,6 +1715,76 @@ mod tests {
             "a NOPC wildcard must not be taken as a handler; got next_pc={}",
             vm.next_pc
         );
+    }
+
+    #[test]
+    fn raise_exception_matches_prefix_wildcard_pattern() {
+        use ricevm_core::ExceptionCase;
+
+        let module = module_with_handler(
+            0,
+            10,
+            0,
+            vec![ExceptionCase {
+                name: Some("fail:*".to_string()),
+                pc: 42,
+            }],
+        );
+        let mut vm = VmState::new(&module).expect("vm init");
+        vm.pc = 5;
+        assert!(vm.raise_exception("fail:oops").is_ok());
+        assert_eq!(vm.next_pc, 42);
+
+        vm.pc = 5;
+        assert!(vm.raise_exception("fail:").is_ok());
+        assert_eq!(vm.next_pc, 42);
+
+        vm.pc = 5;
+        assert!(vm.raise_exception("other").is_err());
+    }
+
+    #[test]
+    fn raise_exception_requires_exact_match_without_star() {
+        use ricevm_core::ExceptionCase;
+
+        let module = module_with_handler(
+            0,
+            10,
+            0,
+            vec![ExceptionCase {
+                name: Some("fail".to_string()),
+                pc: 42,
+            }],
+        );
+        let mut vm = VmState::new(&module).expect("vm init");
+        vm.pc = 5;
+        assert!(vm.raise_exception("fail").is_ok());
+        assert_eq!(vm.next_pc, 42);
+
+        vm.pc = 5;
+        assert!(
+            vm.raise_exception("fail:oops").is_err(),
+            "pattern without trailing `*` must not prefix-match"
+        );
+    }
+
+    #[test]
+    fn raise_exception_matches_literal_star_pattern() {
+        use ricevm_core::ExceptionCase;
+
+        let module = module_with_handler(
+            0,
+            10,
+            0,
+            vec![ExceptionCase {
+                name: Some("*".to_string()),
+                pc: 77,
+            }],
+        );
+        let mut vm = VmState::new(&module).expect("vm init");
+        vm.pc = 5;
+        assert!(vm.raise_exception("anything").is_ok());
+        assert_eq!(vm.next_pc, 77);
     }
 
     /// The record a waiter reads has to be exactly the shape the reference

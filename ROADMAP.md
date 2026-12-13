@@ -263,9 +263,10 @@ rather than a guarantee: a program can run to completion and still print the wro
 - [x] Module-level data initialisers in a module with no `init`, written to the data section as the reference does
 - [x] `alt` statement codegen: send, receive and wildcard arms, `or`-joined guards sharing one body, tuple receives, and blocking via `Alt`/`Nbalt`
 - [x] `pick` statement codegen: tagged-ADT layout (tag at 0, then common fields, variants overlaid), `ref Adt.Variant(...)` construction, and `tagof`
-- [x] 356/945 programs under `external/inferno-os/appl` compile, measured with `-I external/inferno-os/module`
+- [x] 518/945 programs under `external/inferno-os/appl` compile, measured with `-I external/inferno-os/module`
 - [ ] Full type checker (validation, not just inference)
-- [ ] ADT function member calls whose receiver the compiler cannot type -- e.g. through `hd list` (199 corpus files, the largest remaining gap)
+- [x] Inferred-receiver ADT function member calls (`hd list`, aliases, array elements, ADT fields, constructors, tuple destructuring, chained calls, and `mod->x.f()`), reducing ADT method failures from 204 to 24 corpus files
+- [ ] Remaining 24 ADT function member calls (mostly polymorphic `fn[T]` type parameters and value-ADT constructors)
 - [ ] Exception handler block codegen
 - [ ] Cyclic ADT references
 - [ ] Array-of-channels `alt` guards (the VM's alt table cannot express them)
@@ -312,10 +313,10 @@ lowered to `Movw $0`, an `alt` statement emitted no code at all, and a call thro
 every program "compiled" and a coverage number could not distinguish working output from silently wrong output. An earlier claim of 155/159 came
 from that regime, as did a measured 856/945 over `external/inferno-os/appl`.
 
-Those paths are now diagnostics, so the count reflects programs the compiler can actually lower: **356/945**. Measure with
-`-I external/inferno-os/module`; without it no `.m` interface resolves and the number is meaningless. Remaining causes, largest first: 199 ADT
-function member calls, 97 calls to undefined functions, 54 undefined identifiers, 35 interface members this compiler cannot yet represent, 40
-missing interfaces, and a long tail. No input makes the compiler panic.
+Those paths are now diagnostics, so the count reflects programs the compiler can actually lower: **518/945**. Measure with
+`-I external/inferno-os/module`; without it no `.m` interface resolves and the number is meaningless. Remaining causes, largest first: 133
+calls to undefined functions, 48 interface members this compiler cannot yet represent, 43 undefined identifiers, 24 ADT function member
+calls, 17 qualified variable accesses into another module, and a long tail. No input makes the compiler panic.
 
 #### Incomplete Modules
 

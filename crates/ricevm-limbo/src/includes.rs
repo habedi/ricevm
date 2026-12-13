@@ -3,7 +3,7 @@
 //! Reads `.m` module interface files, parses them, and populates
 //! the symbol table with type and function declarations.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::ast::*;
@@ -14,8 +14,9 @@ use crate::symtab::*;
 
 /// Process all include directives in a source file.
 pub fn process_includes(file: &SourceFile, symtab: &mut SymbolTable) {
+    let mut visited = HashSet::new();
     for inc in &file.includes {
-        process_include(&inc.path, symtab);
+        process_include(&inc.path, None, symtab, &mut visited);
     }
 
     // Also process top-level module declarations from the source file itself
@@ -35,9 +36,19 @@ pub fn process_includes(file: &SourceFile, symtab: &mut SymbolTable) {
     }
 }
 
-fn process_include(path: &str, symtab: &mut SymbolTable) {
-    let file_path = find_include_file(path, &symtab.include_paths);
+fn process_include(
+    path: &str,
+    current_dir: Option<&Path>,
+    symtab: &mut SymbolTable,
+    visited: &mut HashSet<PathBuf>,
+) {
+    let file_path = find_include_file(path, current_dir, &symtab.include_paths);
     let Some(file_path) = file_path else { return };
+
+    let canon = std::fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
+    if !visited.insert(canon) {
+        return;
+    }
 
     let src = match std::fs::read_to_string(&file_path) {
         Ok(s) => s,
@@ -53,6 +64,13 @@ fn process_include(path: &str, symtab: &mut SymbolTable) {
         Ok(f) => f,
         Err(_) => return,
     };
+
+    // Recursively process transitive includes before extracting declarations
+    // from this file so constants and types from dependencies are available.
+    let parent_dir = file_path.parent();
+    for inc in &parsed.includes {
+        process_include(&inc.path, parent_dir, symtab, visited);
+    }
 
     // Extract module declarations from the .m file
     for decl in &parsed.decls {
@@ -87,6 +105,8 @@ fn register_module_decl(md: &ModuleDecl, symtab: &mut SymbolTable) {
     let members = extract_module_members(&md.members, symtab);
     symtab.register_module(&md.name, members.clone());
     symtab.register_module_adts(&md.name, extract_module_adts(&md.members));
+    symtab.register_module_funcs(&md.name, extract_module_funcs(&md.members));
+    symtab.register_module_type_aliases(&md.name, extract_module_type_aliases(&md.members));
     symtab.define(
         &md.name,
         Symbol::Module {
@@ -107,7 +127,39 @@ fn extract_module_adts(members: &[ModuleMember]) -> HashMap<String, AdtDecl> {
         .collect()
 }
 
-fn find_include_file(path: &str, search_paths: &[String]) -> Option<PathBuf> {
+/// The function signatures an interface declares, by name.
+fn extract_module_funcs(members: &[ModuleMember]) -> HashMap<String, FuncSig> {
+    members
+        .iter()
+        .filter_map(|m| match m {
+            ModuleMember::Func(sig) => Some((sig.name.clone(), sig.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The type aliases an interface declares, by name.
+fn extract_module_type_aliases(members: &[ModuleMember]) -> HashMap<String, Type> {
+    members
+        .iter()
+        .filter_map(|m| match m {
+            ModuleMember::TypeAlias(ta) => Some((ta.name.clone(), ta.ty.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn find_include_file(
+    path: &str,
+    current_dir: Option<&Path>,
+    search_paths: &[String],
+) -> Option<PathBuf> {
+    if let Some(dir) = current_dir {
+        let full = dir.join(path);
+        if full.exists() {
+            return Some(full);
+        }
+    }
     // Try relative to search paths
     for dir in search_paths {
         let full = Path::new(dir).join(path);
@@ -493,5 +545,91 @@ Fs: module {
             members.get("Nilentry"),
             Some(Symbol::Opaque { .. })
         ));
+    }
+
+    #[test]
+    fn recursive_includes_resolve_and_guard_against_cycles() {
+        let dir = std::env::temp_dir().join(format!("ricevm_inc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        std::fs::write(
+            dir.join("a.m"),
+            "include \"b.m\";\nModA: module {\n    VAL: con ModB->B_VAL + 1;\n};\n",
+        )
+        .expect("write a.m");
+        std::fs::write(
+            dir.join("b.m"),
+            "include \"a.m\";\nModB: module {\n    B_VAL: con 41;\n};\n",
+        )
+        .expect("write b.m");
+
+        let src = "implement T;\ninclude \"a.m\";\nT: module { init: fn(); };\n";
+        let tokens = Lexer::new(src, "<test>").tokenize().expect("lex");
+        let file = crate::parser::Parser::new(tokens, "<test>")
+            .parse_file()
+            .expect("parse");
+        let mut symtab = SymbolTable::new();
+        symtab.add_include_path(dir.to_str().expect("utf8 path"));
+        process_includes(&file, &mut symtab);
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            matches!(
+                symtab.lookup_qualified("ModB", "B_VAL"),
+                Some(Symbol::Const {
+                    value: ConstValue::Int(41),
+                    ..
+                })
+            ),
+            "ModB from transitive include should be in symtab"
+        );
+        assert!(
+            matches!(
+                symtab.lookup_qualified("ModA", "VAL"),
+                Some(Symbol::Const {
+                    value: ConstValue::Int(42),
+                    ..
+                })
+            ),
+            "ModA->VAL should fold using ModB->B_VAL"
+        );
+    }
+
+    #[test]
+    fn register_module_populates_func_sigs_and_type_aliases() {
+        let src = r#"implement Test;
+Test: module {
+    Cmd: type Node;
+    Node: adt { x: int; };
+    open: fn(path: string): ref Node;
+};
+"#;
+        let tokens = Lexer::new(src, "<test>").tokenize().expect("lex");
+        let file = crate::parser::Parser::new(tokens, "<test>")
+            .parse_file()
+            .expect("parse");
+        let mut symtab = SymbolTable::new();
+        process_includes(&file, &mut symtab);
+
+        assert!(
+            symtab
+                .func_sigs
+                .get("Test")
+                .and_then(|m| m.get("open"))
+                .is_some(),
+            "func_sigs should contain Test::open"
+        );
+        assert!(
+            matches!(
+                symtab
+                    .type_aliases
+                    .get("Test")
+                    .and_then(|m| m.get("Cmd")),
+                Some(Type::Named(qn)) if qn.name == "Node"
+            ),
+            "type_aliases should contain Cmd -> Node"
+        );
     }
 }

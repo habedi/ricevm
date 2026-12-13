@@ -189,11 +189,19 @@ fn run(cli: Cli) -> i32 {
                 .file_name()
                 .and_then(|f| f.to_str())
                 .unwrap_or("input.b");
-            let opts = ricevm_limbo::CompileOptions {
-                include_paths: include_paths
+            let mut resolved_include_paths = Vec::new();
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                resolved_include_paths.push(parent.to_string_lossy().to_string());
+            }
+            resolved_include_paths.extend(
+                include_paths
                     .iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect(),
+                    .map(|p| p.to_string_lossy().to_string()),
+            );
+            let opts = ricevm_limbo::CompileOptions {
+                include_paths: resolved_include_paths,
             };
             let start = Instant::now();
             match ricevm_limbo::compile_with_options(&src, filename, &opts) {

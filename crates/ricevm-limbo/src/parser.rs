@@ -947,18 +947,32 @@ impl Parser {
                 self.advance();
                 // Skip optional polymorphic params: Type[T1, T2]
                 self.skip_type_params();
-                // Check for Module->Type or Type.SubType
-                if self.at(&TokenKind::Arrow) || self.at(&TokenKind::Dot) {
+                // Check for Module->Type, Module->Type.Variant, or Type.Variant
+                if self.at(&TokenKind::Arrow) {
                     self.advance();
-                    let member = self.expect_ident()?;
+                    let mut member = self.expect_ident()?;
                     // A qualified name carries its own type arguments:
                     // `type Lmdot Lid '[' types ']'` (limbo.y:38-42 of the type
                     // rules). module/alphabet.m:8 writes
                     // `chan of ref Proxy->Typescmd[ref Value]`.
                     self.skip_type_params();
+                    if self.at(&TokenKind::Dot) {
+                        self.advance();
+                        let variant = self.expect_ident()?;
+                        self.skip_type_params();
+                        member = format!("{member}.{variant}");
+                    }
                     Type::Named(QualName {
                         qualifier: Some(name),
                         name: member,
+                    })
+                } else if self.at(&TokenKind::Dot) {
+                    self.advance();
+                    let variant = self.expect_ident()?;
+                    self.skip_type_params();
+                    Type::Named(QualName {
+                        qualifier: None,
+                        name: format!("{name}.{variant}"),
                     })
                 } else {
                     Type::Named(QualName {
@@ -3427,8 +3441,8 @@ test(c: chan of int)
 
     #[test]
     fn type_shapes() {
-        // `Foo.Bar` and `Foo->Bar` land in the same qualified node, which is
-        // why both render with an arrow.
+        // `Foo->Bar` carries a module qualifier; `Foo.Bar` names a variant
+        // of `Foo` directly.
         let table: &[(&str, &str)] = &[
             ("int", "int"),
             ("byte", "byte"),
@@ -3448,12 +3462,44 @@ test(c: chan of int)
             ("fn(x: int, y: string)", "(fn [int string] )"),
             ("Sys", "Sys"),
             ("Sys->FD", "Sys->FD"),
-            ("Foo.Bar", "Foo->Bar"),
+            ("Foo.Bar", "Foo.Bar"),
             ("Set[int]", "Set"),
         ];
         for (src, want) in table {
             assert_eq!(ty_shape(&ty_of(src)), *want, "type `{src}`");
         }
+    }
+
+    #[test]
+    fn parse_type_handles_adt_variant_and_module_adt_variant() {
+        let ty_of = |s: &str| {
+            let src = format!("implement T;\nx: {s};\n");
+            let file = parse(&src);
+            match &file.decls[0] {
+                Decl::Var(v) => v.ty.clone().unwrap(),
+                other => panic!("expected var decl, got {other:?}"),
+            }
+        };
+        assert!(matches!(
+            ty_of("ref Styx->Tmsg.Attach"),
+            Type::Ref(inner) if matches!(
+                inner.as_ref(),
+                Type::Named(QualName {
+                    qualifier: Some(q),
+                    name,
+                }) if q == "Styx" && name == "Tmsg.Attach"
+            )
+        ));
+        assert!(matches!(
+            ty_of("ref Value.VA"),
+            Type::Ref(inner) if matches!(
+                inner.as_ref(),
+                Type::Named(QualName {
+                    qualifier: None,
+                    name,
+                }) if name == "Value.VA"
+            )
+        ));
     }
 
     // ── Declarations ───────────────────────────────────────────

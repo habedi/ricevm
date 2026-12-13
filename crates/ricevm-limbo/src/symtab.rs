@@ -111,6 +111,10 @@ pub struct SymbolTable {
     /// reads its own fields back from the wrong offsets — so the declaration
     /// is kept whole.
     pub adt_decls: HashMap<String, HashMap<String, crate::ast::AdtDecl>>,
+    /// Function AST signatures by module: module name -> func name -> FuncSig.
+    pub func_sigs: HashMap<String, HashMap<String, crate::ast::FuncSig>>,
+    /// Type aliases by module: module name -> alias name -> target AST Type.
+    pub type_aliases: HashMap<String, HashMap<String, crate::ast::Type>>,
     /// Include search paths
     pub include_paths: Vec<String>,
 }
@@ -150,6 +154,30 @@ impl SymbolTable {
             return;
         }
         self.adt_decls.insert(name.to_string(), adts);
+    }
+
+    /// Register the function AST signatures a module's interface declares.
+    pub fn register_module_funcs(
+        &mut self,
+        name: &str,
+        funcs: HashMap<String, crate::ast::FuncSig>,
+    ) {
+        if funcs.is_empty() {
+            return;
+        }
+        self.func_sigs.insert(name.to_string(), funcs);
+    }
+
+    /// Register the type aliases a module's interface declares.
+    pub fn register_module_type_aliases(
+        &mut self,
+        name: &str,
+        aliases: HashMap<String, crate::ast::Type>,
+    ) {
+        if aliases.is_empty() {
+            return;
+        }
+        self.type_aliases.insert(name.to_string(), aliases);
     }
 
     /// Resolve a type from a module: e.g., "Draw->Context".

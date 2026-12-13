@@ -930,6 +930,9 @@ pub struct CodeGen {
     /// Label of the statement currently being generated, consumed by the next
     /// loop/case construct so `break label` can find it.
     pending_label: Option<String>,
+    /// Frame offsets of enclosing `exception` handler slots, innermost last,
+    /// used by bare `raise;` to re-raise the active exception value.
+    exc_slot_stack: Vec<i32>,
 }
 
 impl Default for CodeGen {
@@ -985,6 +988,7 @@ impl CodeGen {
             pending_global_inits: Vec::new(),
             loop_stack: Vec::new(),
             pending_label: None,
+            exc_slot_stack: Vec::new(),
         }
     }
 
@@ -1629,6 +1633,12 @@ impl CodeGen {
                         self.collect_stmt_imports(&arm.body)?;
                     }
                 }
+                Stmt::Except(e) => {
+                    self.collect_stmt_imports(&e.body.stmts)?;
+                    for arm in &e.arms {
+                        self.collect_stmt_imports(&arm.body)?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1710,23 +1720,40 @@ impl CodeGen {
             let implemented = file.implement.first() == Some(&m.name);
             let mut iota = IotaCounter::default();
             for member in &m.members {
-                let ModuleMember::Const(c) = member else {
-                    continue;
-                };
-                let value = self.fold_const(&c.value, iota.next(c.span));
-                self.qualified_consts
-                    .insert(format!("{}->{}", m.name, c.name), value.clone());
-                if implemented {
-                    self.module_consts.insert(c.name.clone(), value);
+                match member {
+                    ModuleMember::Const(c) => {
+                        let value = self.fold_const(&c.value, iota.next(c.span));
+                        self.qualified_consts
+                            .insert(format!("{}->{}", m.name, c.name), value.clone());
+                        if implemented {
+                            self.module_consts.insert(c.name.clone(), value);
+                        }
+                    }
+                    ModuleMember::Exception(exc) if exc.ty.is_none() => {
+                        let value = Ok(ConstVal::Str(exc.name.clone()));
+                        self.qualified_consts
+                            .insert(format!("{}->{}", m.name, exc.name), value.clone());
+                        if implemented {
+                            self.module_consts.insert(exc.name.clone(), value);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
         let mut iota = IotaCounter::default();
         for decl in &file.decls {
-            if let Decl::Const(c) = decl {
-                let value = self.fold_const(&c.value, iota.next(c.span));
-                self.module_consts.insert(c.name.clone(), value);
+            match decl {
+                Decl::Const(c) => {
+                    let value = self.fold_const(&c.value, iota.next(c.span));
+                    self.module_consts.insert(c.name.clone(), value);
+                }
+                Decl::Exception(exc) if exc.ty.is_none() => {
+                    self.module_consts
+                        .insert(exc.name.clone(), Ok(ConstVal::Str(exc.name.clone())));
+                }
+                _ => {}
             }
         }
     }
@@ -2663,6 +2690,21 @@ impl CodeGen {
                     self.scan_stmt_strings(s);
                 }
             }
+            Stmt::Except(e) => {
+                for s in &e.body.stmts {
+                    self.scan_stmt_strings(s);
+                }
+                for arm in &e.arms {
+                    for pat in &arm.patterns {
+                        if let ExceptPattern::Expr(expr) = pat {
+                            self.scan_expr_strings(expr);
+                        }
+                    }
+                    for s in &arm.body {
+                        self.scan_stmt_strings(s);
+                    }
+                }
+            }
             Stmt::Return(Some(e), _) | Stmt::Raise(Some(e), _) | Stmt::Spawn(e, _) => {
                 self.scan_expr_strings(e)
             }
@@ -2844,6 +2886,7 @@ impl CodeGen {
     fn gen_func(&mut self, func: &FuncDecl) -> Result<(), String> {
         let entry_pc = self.code.len();
         self.locals.clear();
+        self.exc_slot_stack.clear();
         if let Some(snap) = self.global_type_snapshot.clone() {
             self.restore_var_types(&snap);
         }
@@ -3093,6 +3136,7 @@ impl CodeGen {
                 Ok(())
             }
             Stmt::Case(s) => self.gen_case(s),
+            Stmt::Except(s) => self.gen_except(s),
             Stmt::Do(s) => self.gen_do(s),
             Stmt::Label(name, inner) => {
                 // The label belongs to the construct it prefixes; the next
@@ -3162,7 +3206,15 @@ impl CodeGen {
             Stmt::Pick(s) => self.gen_pick(s),
             // Unsupported constructs are hard errors: emitting nothing at all
             // would silently drop the statement's behavior.
-            Stmt::Raise(None, _) => Err("bare `raise` (re-raise) is not supported yet".to_string()),
+            Stmt::Raise(None, _) => {
+                let Some(&slot) = self.exc_slot_stack.last() else {
+                    return Err(
+                        "bare `raise` is only valid inside an exception handler".to_string()
+                    );
+                };
+                self.emit(Opcode::Raise, op_fp(slot), mid_unused(), op_unused());
+                Ok(())
+            }
         }
     }
 
@@ -3803,6 +3855,11 @@ impl CodeGen {
                         Some(_) => ValType::Ptr,
                         None => ValType::Word,
                     }
+                } else if let Expr::Ident(name, _) = callee.as_ref() {
+                    self.func_ret_types
+                        .get(name)
+                        .map(val_type_of)
+                        .unwrap_or(ValType::Word)
                 } else {
                     ValType::Word
                 }
@@ -4226,6 +4283,164 @@ impl CodeGen {
         }
         // `break` in an arm lands here too; `continue` never targets an `alt`.
         self.pop_loop(end_pc, end_pc);
+        Ok(())
+    }
+
+    fn gen_except(&mut self, s: &ExceptStmt) -> Result<(), String> {
+        let begin_pc = self.code.len() as i32;
+        for stmt in &s.body.stmts {
+            self.gen_stmt(stmt)?;
+        }
+        let end_pc = self.code.len() as i32;
+
+        let skip_jmp = self.code.len();
+        self.emit(Opcode::Jmp, op_unused(), mid_unused(), op_imm(0));
+
+        let exc_slot = self.alloc_temp();
+        // Record a synthetic pointer slot in `self.locals` so `frame_ptrs`
+        // traces `exc_slot` even when the handler is unnamed or shadows a local.
+        self.locals.push((
+            format!("__exc_{exc_slot}"),
+            exc_slot,
+            ValType::Ptr,
+            NumKind::Word,
+        ));
+
+        let saved_local = s.var.as_ref().map(|var_name| {
+            let prev_locals: Vec<(usize, (String, i32, ValType, NumKind))> = self
+                .locals
+                .iter()
+                .enumerate()
+                .filter(|(_, (n, _, _, _))| n == var_name)
+                .map(|(i, e)| (i, e.clone()))
+                .collect();
+            self.locals.retain(|(n, _, _, _)| n != var_name);
+            self.locals
+                .push((var_name.clone(), exc_slot, ValType::Ptr, NumKind::Word));
+            let prev_adt = self.local_adt_type.remove(var_name);
+            let prev_arr = self.local_array_elem.remove(var_name);
+            let prev_chan = self.local_chan_elem.remove(var_name);
+            let prev_list = self.local_list_elem.remove(var_name);
+            let prev_tuple = self.local_tuple.remove(var_name);
+            let prev_mod = self.module_handle_type.remove(var_name);
+            (
+                var_name.clone(),
+                prev_locals,
+                prev_adt,
+                prev_arr,
+                prev_chan,
+                prev_list,
+                prev_tuple,
+                prev_mod,
+            )
+        });
+
+        self.exc_slot_stack.push(exc_slot);
+        self.push_loop(false);
+
+        let mut named_cases: Vec<ricevm_core::ExceptionCase> = Vec::new();
+        let mut wildcard_pc: Option<i32> = None;
+        let mut end_jmps: Vec<usize> = Vec::new();
+
+        let arms_res: Result<(), String> = (|| {
+            for arm in &s.arms {
+                let arm_pc = self.code.len() as i32;
+                for pat in &arm.patterns {
+                    match pat {
+                        ExceptPattern::Wildcard => {
+                            if wildcard_pc.is_some() {
+                                return Err(
+                                    "an `exception` handler may have only one `*` arm".to_string()
+                                );
+                            }
+                            wildcard_pc = Some(arm_pc);
+                        }
+                        ExceptPattern::Expr(expr) => {
+                            let pat_str = match expr {
+                                Expr::StringLit(lit, _) => lit.clone(),
+                                _ => match self.fold_const(expr, 0) {
+                                    Ok(ConstVal::Str(lit)) => lit,
+                                    _ => {
+                                        return Err(
+                                            "exception handler pattern must be a string constant or `*`"
+                                                .to_string(),
+                                        );
+                                    }
+                                },
+                            };
+                            named_cases.push(ricevm_core::ExceptionCase {
+                                name: Some(pat_str),
+                                pc: arm_pc,
+                            });
+                        }
+                    }
+                }
+                for stmt in &arm.body {
+                    self.gen_stmt(stmt)?;
+                }
+                end_jmps.push(self.code.len());
+                self.emit(Opcode::Jmp, op_unused(), mid_unused(), op_imm(0));
+            }
+            Ok(())
+        })();
+
+        self.exc_slot_stack.pop();
+        if let Some((
+            var_name,
+            prev_locals,
+            prev_adt,
+            prev_arr,
+            prev_chan,
+            prev_list,
+            prev_tuple,
+            prev_mod,
+        )) = saved_local
+        {
+            self.locals.retain(|(n, _, _, _)| n != &var_name);
+            for (_, entry) in prev_locals {
+                self.locals.push(entry);
+            }
+            if let Some(v) = prev_adt {
+                self.local_adt_type.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_arr {
+                self.local_array_elem.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_chan {
+                self.local_chan_elem.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_list {
+                self.local_list_elem.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_tuple {
+                self.local_tuple.insert(var_name.clone(), v);
+            }
+            if let Some(v) = prev_mod {
+                self.module_handle_type.insert(var_name, v);
+            }
+        }
+
+        let after_pc = self.code.len() as i32;
+        self.code[skip_jmp].destination = op_imm(after_pc);
+        for j in end_jmps {
+            self.code[j].destination = op_imm(after_pc);
+        }
+        self.pop_loop(after_pc, after_pc);
+        arms_res?;
+
+        if begin_pc < end_pc {
+            named_cases.push(ricevm_core::ExceptionCase {
+                name: None,
+                pc: wildcard_pc.unwrap_or(-1),
+            });
+            self.handlers.push(ricevm_core::Handler {
+                exception_offset: exc_slot,
+                begin_pc,
+                end_pc,
+                type_descriptor: None,
+                cases: named_cases,
+            });
+        }
         Ok(())
     }
 

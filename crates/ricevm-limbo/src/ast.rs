@@ -200,6 +200,7 @@ pub enum Stmt {
     Case(CaseStmt),
     Alt(AltStmt),
     Pick(PickStmt),
+    Except(ExceptStmt),
     Return(Option<Expr>, Span),
     Break(Option<String>, Span),
     Continue(Option<String>, Span),
@@ -307,6 +308,26 @@ pub enum AltDest {
     TupleDecl(Vec<String>),
     /// `x = <-c`, `a[i] = <-c`, `p.f = <-c` — assigns to an existing lvalue.
     Assign(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct ExceptStmt {
+    pub body: Block,
+    pub var: Option<String>,
+    pub arms: Vec<ExceptArm>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExceptArm {
+    pub patterns: Vec<ExceptPattern>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExceptPattern {
+    Expr(Expr),
+    Wildcard,
 }
 
 #[derive(Debug, Clone)]

@@ -2841,3 +2841,271 @@ init(nil: ref Draw->Context, nil: list of string)
         "expected IPint.bits in module imports"
     );
 }
+
+// ── Exception handler blocks ────────────────────────────────────
+
+#[test]
+fn exception_handler_catches_exact_match_and_binds_variable() {
+    let out = run_body(
+        r#"
+    res := "none";
+    {
+        raise "boom";
+        res = "after";
+    } exception e {
+    "boom" =>
+        res = "caught:" + e;
+    }
+    raise "res=" + res;
+"#,
+    );
+    assert_raises(out, "res=caught:boom");
+}
+
+#[test]
+fn exception_handler_prefix_wildcard_and_or_patterns() {
+    let out = run_src(
+        r#"implement T;
+test_case(msg: string): string
+{
+	{
+		raise msg;
+	} exception e {
+	"fail:*" =>
+		return "prefix:" + e;
+	"a" or "b" =>
+		return "or:" + e;
+	"err" =>
+		return "exact:" + e;
+	* =>
+		return "wild:" + e;
+	}
+	return "ok";
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	r := test_case("fail:bad")
+		+ "," + test_case("b")
+		+ "," + test_case("err")
+		+ "," + test_case("err:more");
+	raise "r=" + r;
+}
+"#,
+    );
+    assert_raises(out, "r=prefix:fail:bad,or:b,exact:err,wild:err:more");
+}
+
+#[test]
+fn exception_handler_skipped_on_normal_completion() {
+    let out = run_body(
+        r#"
+    x := 10;
+    {
+        x = x + 5;
+    } exception e {
+    * =>
+        x = 999;
+    }
+    raise "x=" + string x;
+"#,
+    );
+    assert_raises(out, "x=15");
+}
+
+#[test]
+fn exception_handler_unwinds_from_called_function() {
+    let out = run_src(
+        r#"implement T;
+boom(n: int): int
+{
+	if (n > 0)
+		raise "fail:deep";
+	return 1;
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	msg := "";
+	{
+		boom(3);
+		msg = "ok";
+	} exception e {
+	"fail:*" =>
+		msg = e;
+	}
+	raise "msg=" + msg;
+}
+"#,
+    );
+    assert_raises(out, "msg=fail:deep");
+}
+
+#[test]
+fn nested_exception_handlers_and_bare_reraise() {
+    let out = run_src(
+        r#"implement T;
+run_case(mode: int): string
+{
+	{
+		{
+			if (mode == 1)
+				raise "inner";
+			if (mode == 2)
+				raise "pass";
+			raise "rethrow";
+		} exception e {
+		"inner" =>
+			return "caught_inner:" + e;
+		"rethrow" =>
+			raise;
+		}
+	} exception outer {
+	* =>
+		return "caught_outer:" + outer;
+	}
+	return "none";
+}
+run_unnamed(): string
+{
+	{
+		{
+			raise "err:unnamed";
+		} exception {
+		"err:*" =>
+			raise;
+		}
+	} exception e {
+	* =>
+		return e;
+	}
+	return "none";
+}
+init(nil: ref Draw->Context, nil: list of string)
+{
+	res := run_case(1) + "|" + run_case(2) + "|" + run_case(3) + "|" + run_unnamed();
+	raise "res=" + res;
+}
+"#,
+    );
+    assert_raises(
+        out,
+        "res=caught_inner:inner|caught_outer:pass|caught_outer:rethrow|err:unnamed",
+    );
+}
+
+#[test]
+fn named_exception_declaration_is_raised_and_caught() {
+    let out = run_src(
+        r#"implement T;
+Boom: exception;
+init(nil: ref Draw->Context, nil: list of string)
+{
+	got := "";
+	{
+		raise Boom;
+	} exception e {
+	Boom =>
+		got = "caught:" + e;
+	}
+	raise "got=" + got;
+}
+"#,
+    );
+    assert_raises(out, "got=caught:Boom");
+}
+
+#[test]
+fn exception_handler_break_and_continue_control_flow() {
+    let out = run_body(
+        r#"
+    sum := 0;
+    for (i := 0; i < 4; i++) {
+        {
+            if (i == 1)
+                raise "skip";
+            if (i == 2)
+                raise "brk";
+            sum += 10;
+        } exception {
+        "skip" =>
+            continue;
+        "brk" =>
+            sum += 1;
+            break;
+        }
+        sum += 100;
+    }
+    raise "sum=" + string sum;
+"#,
+    );
+    assert_raises(out, "sum=321");
+}
+
+#[test]
+fn exception_variable_shadows_outer_local_without_clobbering_it() {
+    let out = run_body(
+        r#"
+    e := 42;
+    s := "";
+    {
+        raise "hi";
+    } exception e {
+    "hi" =>
+        s = e;
+    }
+    raise "e=" + string e + ",s=" + s;
+"#,
+    );
+    assert_raises(out, "e=42,s=hi");
+}
+
+#[test]
+fn bare_raise_outside_exception_handler_is_compile_error() {
+    let src = "implement T;\ninit(nil: ref Draw->Context, nil: list of string)\n{\n\traise;\n}\n";
+    let err = ricevm_limbo::compile(src, "test.b")
+        .expect_err("bare raise outside exception handler must fail to compile");
+    assert!(
+        err.contains("raise"),
+        "expected diagnostic mentioning raise, got: {err}"
+    );
+}
+
+#[test]
+fn exception_handler_roundtrips_through_dis_binary_and_loader() {
+    let src = r#"implement T;
+init(nil: ref Draw->Context, nil: list of string)
+{
+	a := "";
+	b := "";
+	c := "";
+	{
+	} exception {
+	* =>
+		a = "empty";
+	}
+	{
+		raise "only";
+	} exception e {
+	"only" =>
+		b = e;
+	}
+	{
+		raise "any";
+	} exception e {
+	"other" =>
+		c = "no";
+	* =>
+		c = e;
+	}
+	raise "r=" + a + "," + b + "," + c;
+}
+"#;
+    let bytes = ricevm_limbo::compile_to_bytes(src, "test.b").expect("compile to bytes");
+    let module = ricevm_loader::load(&bytes).expect("load dis bytes");
+    let err = ricevm_execute::execute(&module)
+        .expect_err("guest should raise result")
+        .to_string();
+    assert_eq!(
+        err,
+        "thread exited with error: unhandled exception: r=,only,any"
+    );
+}

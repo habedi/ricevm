@@ -1018,13 +1018,22 @@ impl Parser {
                 if self.at(&TokenKind::Exception) {
                     self.advance();
                     // Optional exception variable name
-                    if let TokenKind::Ident(_) = self.peek() {
+                    let var = if let TokenKind::Ident(name) = self.peek().clone() {
                         self.advance();
-                    }
+                        Some(name)
+                    } else {
+                        None
+                    };
                     // Parse exception handler body: { pattern => stmts; ... }
                     self.expect(&TokenKind::LBrace)?;
-                    self.parse_exception_body()?;
+                    let arms = self.parse_exception_body()?;
                     self.expect(&TokenKind::RBrace)?;
+                    return Ok(Stmt::Except(ExceptStmt {
+                        body: block,
+                        var,
+                        arms,
+                        span,
+                    }));
                 }
                 Ok(Stmt::Block(block))
             }
@@ -1135,7 +1144,7 @@ impl Parser {
                     self.advance();
                 }
                 self.expect(&TokenKind::LBrace)?;
-                self.parse_exception_body()?;
+                let _ = self.parse_exception_body()?;
                 self.expect(&TokenKind::RBrace)?;
                 Ok(Stmt::Empty)
             }
@@ -1170,73 +1179,33 @@ impl Parser {
     }
 
     /// Parse the body of an exception handler block: `pattern => stmts; ...`
-    fn parse_exception_body(&mut self) -> Result<(), ParseError> {
+    fn parse_exception_body(&mut self) -> Result<Vec<ExceptArm>, ParseError> {
+        let mut arms = Vec::new();
         while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-            // Parse pattern: string literal, "*", or identifier, possibly with "or"
-            let mut depth = 0;
+            let mut patterns = Vec::new();
             loop {
-                match self.peek() {
-                    TokenKind::FatArrow if depth == 0 => {
-                        self.advance();
-                        break;
-                    }
-                    TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
-                        depth += 1;
-                        self.advance();
-                    }
-                    TokenKind::RParen | TokenKind::RBracket => {
-                        depth -= 1;
-                        self.advance();
-                    }
-                    TokenKind::RBrace => {
-                        if depth > 0 {
-                            depth -= 1;
-                            self.advance();
-                        } else {
-                            return Ok(());
-                        }
-                    }
-                    TokenKind::Eof => return Ok(()),
-                    _ => {
-                        self.advance();
-                    }
+                if self.at_wildcard_arm() {
+                    self.advance();
+                    patterns.push(ExceptPattern::Wildcard);
+                } else {
+                    patterns.push(ExceptPattern::Expr(self.parse_expr()?));
                 }
-            }
-            // Parse handler body statements until next pattern or closing brace
-            while !self.at(&TokenKind::RBrace) && !self.at(&TokenKind::Eof) {
-                // Check if next tokens form a new pattern (string/ident/star followed by =>)
-                if self.is_exception_pattern_start() {
+                if !self.at(&TokenKind::Or) {
                     break;
                 }
-                self.parse_stmt()?;
+                self.advance();
             }
-        }
-        Ok(())
-    }
-
-    /// Check if the current position starts an exception pattern.
-    fn is_exception_pattern_start(&self) -> bool {
-        // Patterns: "string", *, identifier — all followed eventually by =>
-        match self.peek() {
-            TokenKind::Star => return self.at_wildcard_arm(),
-            TokenKind::StringLit(_) | TokenKind::Ident(_) => {}
-            _ => return false,
-        }
-        // Look ahead for => (possibly through "or" separators)
-        let mut i = self.pos + 1;
-        while i < self.tokens.len() {
-            match &self.tokens[i].kind {
-                TokenKind::FatArrow => return true,
-                TokenKind::Or => {
-                    i += 1;
-                } // skip 'or' separator
-                TokenKind::StringLit(_) | TokenKind::Ident(_) | TokenKind::Star => {
-                    i += 1;
-                }
-                _ => return false,
+            self.expect(&TokenKind::FatArrow)?;
+            let mut body = Vec::new();
+            while !self.at(&TokenKind::RBrace)
+                && !self.at(&TokenKind::Eof)
+                && !self.is_case_pattern_start()
+            {
+                body.push(self.parse_stmt()?);
             }
+            arms.push(ExceptArm { patterns, body });
         }
-        false
+        Ok(arms)
     }
 
     /// Check if the current position is a label: `name: stmt`
@@ -4431,8 +4400,6 @@ test()
 
     #[test]
     fn block_with_an_exception_handler() {
-        // The handler is skipped rather than kept, so the statement is the
-        // block itself.
         let stmts = stmts_of(
             r#"implement T;
 test()
@@ -4452,10 +4419,14 @@ test()
 }
 "#,
         );
-        let Stmt::Block(b) = &stmts[0] else {
-            panic!("expected a block statement");
+        let Stmt::Except(ex) = &stmts[0] else {
+            panic!("expected an exception statement");
         };
-        assert_eq!(b.stmts.len(), 1);
+        assert_eq!(ex.var.as_deref(), Some("e"));
+        assert_eq!(ex.body.stmts.len(), 1);
+        assert_eq!(ex.arms.len(), 2);
+        assert!(matches!(ex.arms[0].patterns[0], ExceptPattern::Expr(_)));
+        assert!(matches!(ex.arms[1].patterns[0], ExceptPattern::Wildcard));
         assert!(matches!(&stmts[1], Stmt::Empty));
     }
 
@@ -4486,9 +4457,8 @@ test(reqdone: chan of int)
         );
     }
 
-    /// An exception handler pattern may hold brackets of its own, and the
-    /// scanner that looks for the `=>` has to count them rather than stop at
-    /// the first one.
+    /// An exception handler pattern may hold brackets or function-like
+    /// exception arguments, and the arm scanner keeps all patterns and arms.
     #[test]
     fn exception_handler_pattern_with_nested_brackets() {
         let stmts = stmts_of(
@@ -4506,7 +4476,12 @@ test()
 }
 "#,
         );
-        assert!(matches!(&stmts[0], Stmt::Block(_)));
+        let Stmt::Except(ex) = &stmts[0] else {
+            panic!("expected an exception statement");
+        };
+        assert_eq!(ex.arms.len(), 2);
+        assert_eq!(ex.arms[0].patterns.len(), 2);
+        assert!(matches!(ex.arms[1].patterns[0], ExceptPattern::Wildcard));
     }
 
     /// A selector in an expression list is parsed and dropped. The reference

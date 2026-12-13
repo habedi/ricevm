@@ -267,7 +267,7 @@ rather than a guarantee: a program can run to completion and still print the wro
 - [ ] Full type checker (validation, not just inference)
 - [x] Inferred-receiver ADT function member calls (`hd list`, aliases, array elements, ADT fields, constructors, tuple destructuring, chained calls, and `mod->x.f()`), reducing ADT method failures from 204 to 24 corpus files
 - [ ] Remaining 24 ADT function member calls (mostly polymorphic `fn[T]` type parameters and value-ADT constructors)
-- [ ] Exception handler block codegen
+- [x] Exception handler block codegen (`{ ... } exception [e] { ... }`, string and wildcard patterns, bare `raise;` re-raise, and simple `exception` declarations; parameterized exceptions remain unsupported)
 - [ ] Cyclic ADT references
 - [ ] Array-of-channels `alt` guards (the VM's alt table cannot express them)
 

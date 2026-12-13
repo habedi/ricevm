@@ -42,7 +42,7 @@ The built-in Limbo compiler (`ricevm-limbo`) handles a large subset of the langu
   produce results.
 - Array-of-channels `alt` guards: an `alt` arm can receive from a single channel, but not from an array of channels.
   The alt table the VM reads has no way to express that form.
-- No exception handler block codegen: `raise` works, but `{ ... } exception { ... }` blocks do not generate handler table entries.
+- Parameterized exception handler codegen: `{ ... } exception [e] { ... }` blocks, string/wildcard patterns, bare `raise;`, and simple `exception` declarations are supported, while typed/parameterized exception values are not yet supported.
 - Remaining ADT function member calls: inferred receivers (`hd list`, aliases, array elements, ADT fields, constructors, tuple destructuring, and `mod->x.f()`) are supported, leaving 24 corpus files that still fail on polymorphic `fn[T]` receivers or inline value-ADT constructors.
 - Cyclic ADT references: standard ADTs with int, byte, big, real, string, list, ref, and array fields work end-to-end (including correct
   field offsets, kind-matched moves, and nested access), and so do tagged ADTs with `pick`. Cyclic ADT references are not yet supported.
